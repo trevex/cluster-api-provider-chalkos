@@ -225,7 +225,7 @@ type ChalkosControlPlaneRemediationSpec struct {
 
 	// MinHealthyPeriodSeconds is how long after a remediation a Machine that turns unhealthy counts
 	// as a retry of it; after that it starts a new sequence, whose retries count from zero. Unset,
-	// it is DefaultMinHealthyPeriodSeconds, an hour.
+	// it is 3600, an hour.
 	// +optional
 	// +kubebuilder:validation:Minimum=0
 	MinHealthyPeriodSeconds *int32 `json:"minHealthyPeriodSeconds,omitempty"`

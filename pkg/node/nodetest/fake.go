@@ -289,7 +289,7 @@ func (f *Fake) EtcdLeave(_ context.Context, addr string, _ clustersecrets.Secret
 }
 
 // EtcdRemoveMember removes member through the machine at addr installed as name and records it;
-// a refused removal is not recorded.
+// a refused removal is not recorded in Removed; HandOffTo records its leader either way.
 func (f *Fake) EtcdRemoveMember(_ context.Context, addr string, _ clustersecrets.Secrets, name, member, leader string) error {
 	if member == "" {
 		return node.ErrNoMember
