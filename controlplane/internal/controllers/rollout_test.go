@@ -450,13 +450,14 @@ func TestClusterChangeKeepsTheObservedFiles(t *testing.T) {
 	}
 }
 
-// The machine template cannot set the spec hash or the pre-terminate hook: neither on a new
-// Machine nor on an existing one, which stays up to date.
+// The machine template cannot set the spec hash, the pre-terminate hook or the remediation record:
+// neither on a new Machine nor on an existing one, which stays up to date.
 func TestTemplateCannotSetReservedAnnotations(t *testing.T) {
 	e := newEnv(t, 1, true)
 	cp := e.cp()
 	cp.Spec.MachineTemplate.ObjectMeta.Annotations = map[string]string{
-		controlplanev1.SpecHashAnnotation: "bogus", machineutil.HookAnnotation: "bogus", "example.org/note": "kept",
+		controlplanev1.SpecHashAnnotation: "bogus", machineutil.HookAnnotation: "bogus", controlplanev1.RemediationForAnnotation: "bogus",
+		"example.org/note": "kept",
 	}
 	if err := testClient.Update(t.Context(), cp); err != nil {
 		t.Fatal(err)
@@ -469,7 +470,7 @@ func TestTemplateCannotSetReservedAnnotations(t *testing.T) {
 	}
 	m := e.machine(first.Name)
 	if m.Annotations[controlplanev1.SpecHashAnnotation] != want || m.Annotations[machineutil.HookAnnotation] != machineutil.ControlPlaneHookOwner ||
-		m.Annotations["example.org/note"] != "kept" {
+		m.Annotations["example.org/note"] != "kept" || m.Annotations[controlplanev1.RemediationForAnnotation] != "" {
 		t.Errorf("the Machine's annotations %v, want the controller's hash and hook", m.Annotations)
 	}
 	if got := e.config(first.Name).Annotations[controlplanev1.SpecHashAnnotation]; got != want {

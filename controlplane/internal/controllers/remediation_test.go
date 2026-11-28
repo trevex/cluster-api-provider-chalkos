@@ -24,6 +24,7 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
@@ -320,4 +321,161 @@ func TestPickForRemediation(t *testing.T) {
 			t.Errorf("%s: picked %s, want %s", name, got.Name, tc.want)
 		}
 	}
+}
+
+// setRemediation sets the ChalkosControlPlane's spec.remediation.
+func (e *env) setRemediation(spec controlplanev1.ChalkosControlPlaneRemediationSpec) {
+	e.t.Helper()
+	cp := e.cp()
+	cp.Spec.Remediation = spec
+	if err := testClient.Update(e.t.Context(), cp); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// recordRemediation gives the Machine name the record of a replacement: the remediation of the
+// Machine of, ago before the test clock's now, with the retries.
+func (e *env) recordRemediation(name, of string, ago time.Duration, retries int) {
+	e.t.Helper()
+	m := e.machine(name)
+	original := m.DeepCopy()
+	metav1.SetMetaDataAnnotation(&m.ObjectMeta, controlplanev1.RemediationForAnnotation,
+		remediationData{Machine: of, Timestamp: metav1.NewTime(e.clock.Now().Add(-ago)), RetryCount: retries}.String())
+	if err := testClient.Patch(e.t.Context(), m, client.MergeFrom(original)); err != nil {
+		e.t.Fatal(err)
+	}
+}
+
+// wantLastRemediation fails the test unless status.lastRemediation names the Machine with the
+// retries.
+func wantLastRemediation(t *testing.T, cp *controlplanev1.ChalkosControlPlane, machine string, retries int32) {
+	t.Helper()
+	l := cp.Status.LastRemediation
+	if l.Machine != machine || l.RetryCount == nil || *l.RetryCount != retries || l.Time.IsZero() {
+		t.Fatalf("lastRemediation %+v, want %s with %d retries", l, machine, retries)
+	}
+}
+
+// A replacement that turns unhealthy within minHealthyPeriodSeconds is a retry: it waits for
+// retryPeriodSeconds, stops at maxRetry, and counts up; later, or once out of date, it starts a new
+// sequence. So does a Machine whose record cannot be read.
+func TestRemediationRetries(t *testing.T) {
+	for name, tc := range map[string]struct {
+		spec    controlplanev1.ChalkosControlPlaneRemediationSpec
+		record  string
+		ago     time.Duration
+		retries int
+		stamp   bool
+		reason  string
+		text    string
+		count   int
+	}{
+		"no record":                  {count: 0},
+		"a retry":                    {record: "c1-cp-first", ago: 10 * time.Minute, retries: 0, count: 1},
+		"a later retry":              {spec: controlplanev1.ChalkosControlPlaneRemediationSpec{MaxRetry: ptr.To[int32](3)}, record: "c1-cp-first", ago: 10 * time.Minute, retries: 2, count: 3},
+		"after minHealthyPeriod":     {record: "c1-cp-first", ago: 2 * time.Hour, retries: 3, count: 0},
+		"a shorter minHealthyPeriod": {spec: controlplanev1.ChalkosControlPlaneRemediationSpec{MinHealthyPeriodSeconds: ptr.To[int32](300)}, record: "c1-cp-first", ago: 10 * time.Minute, retries: 1, count: 0},
+		"maxRetry reached": {spec: controlplanev1.ChalkosControlPlaneRemediationSpec{MaxRetry: ptr.To[int32](2)}, record: "c1-cp-first", ago: 10 * time.Minute, retries: 2,
+			reason: controlplanev1.MachineCannotBeRemediatedReason, text: "maxRetry"},
+		"out of date": {spec: controlplanev1.ChalkosControlPlaneRemediationSpec{MaxRetry: ptr.To[int32](1)}, record: "c1-cp-first", ago: 10 * time.Minute, retries: 1, stamp: true, count: 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, 3, true)
+			ms, _ := e.rollingControlPlane(3)
+			e.setRemediation(tc.spec)
+			if tc.record != "" {
+				e.recordRemediation(ms[1].Name, tc.record, tc.ago, tc.retries)
+			}
+			if tc.stamp {
+				e.stamp(ms[1].Name, "other")
+			}
+			e.markUnhealthy(ms[1].Name, true)
+			e.mustReconcile()
+			if tc.reason != "" {
+				if len(e.deleted()) != 0 {
+					t.Fatalf("deleted %v", e.deleted())
+				}
+				e.wantOwnerRemediated(ms[1].Name, tc.reason, tc.text)
+				e.wantNoWrite()
+				return
+			}
+			d, ok := e.inProgress()
+			if !ok || d.Machine != ms[1].Name || d.RetryCount != tc.count {
+				t.Fatalf("in progress %+v, %v; want %s with %d retries", d, ok, ms[1].Name, tc.count)
+			}
+			wantLastRemediation(t, e.cp(), ms[1].Name, int32(tc.count))
+		})
+	}
+}
+
+// A Machine whose record cannot be read starts a new sequence.
+func TestRemediationUnreadableRecord(t *testing.T) {
+	e := newEnv(t, 3, true)
+	ms, _ := e.rollingControlPlane(3)
+	e.setRemediation(controlplanev1.ChalkosControlPlaneRemediationSpec{MaxRetry: ptr.To[int32](0)})
+	m := e.machine(ms[1].Name)
+	original := m.DeepCopy()
+	metav1.SetMetaDataAnnotation(&m.ObjectMeta, controlplanev1.RemediationForAnnotation, "{")
+	if err := testClient.Patch(t.Context(), m, client.MergeFrom(original)); err != nil {
+		t.Fatal(err)
+	}
+	e.markUnhealthy(ms[1].Name, true)
+	e.mustReconcile()
+	if d, ok := e.inProgress(); !ok || d.Machine != ms[1].Name || d.RetryCount != 0 {
+		t.Fatalf("in progress %+v, %v; want %s with no retries", d, ok, ms[1].Name)
+	}
+}
+
+// A retry within retryPeriodSeconds waits until the period ends, writing nothing meanwhile.
+func TestRemediationRetryPeriod(t *testing.T) {
+	e := newEnv(t, 3, true)
+	ms, _ := e.rollingControlPlane(3)
+	e.setRemediation(controlplanev1.ChalkosControlPlaneRemediationSpec{RetryPeriodSeconds: ptr.To[int32](600)})
+	e.recordRemediation(ms[1].Name, "c1-cp-first", 5*time.Minute, 0)
+	e.markUnhealthy(ms[1].Name, true)
+	if res := e.mustReconcile(); res.RequeueAfter <= 0 || res.RequeueAfter > 5*time.Minute {
+		t.Errorf("requeue after %s, want by the end of the retry period", res.RequeueAfter)
+	}
+	e.wantOwnerRemediated(ms[1].Name, controlplanev1.MachineRemediationDeferredReason, "retryPeriodSeconds")
+	e.wantNoWrite()
+	if _, ok := e.inProgress(); ok {
+		t.Fatal("a deferred retry recorded a remediation")
+	}
+	e.clock.Step(5 * time.Minute)
+	e.mustReconcile()
+	if d, ok := e.inProgress(); !ok || d.RetryCount != 1 {
+		t.Fatalf("in progress %+v, %v; want the first retry", d, ok)
+	}
+}
+
+// The replacement takes the record over as remediation-for, its ChalkosConfig does not, and the
+// record in progress goes; lastRemediation follows it.
+func TestReplacementRecordsTheRemediation(t *testing.T) {
+	e := newEnv(t, 3, true)
+	ms, addrs := e.rollingControlPlane(3)
+	e.markUnhealthy(ms[1].Name, true)
+	e.mustReconcile()
+	record := e.cp().Annotations[controlplanev1.RemediationInProgressAnnotation]
+	wantLastRemediation(t, e.cp(), ms[1].Name, 0)
+	e.finishRemoval(ms[1].Name, []clusterv1.Machine{ms[0], ms[2]}, addrs)
+	e.mustReconcile()
+	var repl *clusterv1.Machine
+	for _, m := range e.wantMachines(3) {
+		if !slices.ContainsFunc(ms, func(o clusterv1.Machine) bool { return o.Name == m.Name }) {
+			repl = &m
+		}
+	}
+	if repl == nil {
+		t.Fatal("no replacement")
+	}
+	if got := repl.Annotations[controlplanev1.RemediationForAnnotation]; got != record {
+		t.Errorf("the replacement's record %q, want %q", got, record)
+	}
+	if _, ok := e.config(repl.Name).Annotations[controlplanev1.RemediationForAnnotation]; ok {
+		t.Error("the ChalkosConfig carries the record")
+	}
+	if _, ok := e.inProgress(); ok {
+		t.Error("the record in progress stays")
+	}
+	wantLastRemediation(t, e.cp(), ms[1].Name, 0)
 }

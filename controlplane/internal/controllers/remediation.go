@@ -173,15 +173,15 @@ func (r *ChalkosControlPlaneReconciler) reconcileRemediation(ctx context.Context
 // remediationGate says why the Machine m is not remediated now, as the reason and message of its
 // OwnerRemediated condition, and when to look again; an empty reason lets it go, with the
 // remediation to record. The gates, in order: another remediation in progress or a Machine being
-// deleted, so that one Machine is remediated at a time; a guard, or the image's check of the
-// replacement's documents, that keeps any new Machine from being made, since a Machine whose
-// replacement cannot be made is never deleted; and, once the control plane is initialized, a
-// single Machine, whose replacement would have no etcd to join, stepProblem with m leaving, which
-// waits for a Machine's join or deletion or for etcd's members unless the removal loses etcd's
-// quorum, no other Machine with healthy control-plane components, and a removal that loses etcd's
-// quorum, the last two CannotBeRemediated, as Cluster API's own control plane checks them. Before
-// the initialization none of the last applies: a first Machine that never bootstrapped holds no
-// data.
+// deleted, so that one Machine is remediated at a time; the retry limits of spec.remediation,
+// which retryLimits checks; a guard, or the image's check of the replacement's documents, that
+// keeps any new Machine from being made, since a Machine whose replacement cannot be made is never
+// deleted; and, once the control plane is initialized, a single Machine, whose replacement would
+// have no etcd to join, stepProblem with m leaving, which waits for a Machine's join or deletion
+// or for etcd's members unless the removal loses etcd's quorum, no other Machine with healthy
+// control-plane components, and a removal that loses etcd's quorum, the last two
+// CannotBeRemediated, as Cluster API's own control plane checks them. Before the initialization
+// none of the last applies: a first Machine that never bootstrapped holds no data.
 func (r *ChalkosControlPlaneReconciler) remediationGate(ctx context.Context, s *scope, sec clustersecrets.Secrets, m *clusterv1.Machine) (data remediationData, reason, message string, res ctrl.Result, err error) {
 	const deferred, cannot = controlplanev1.MachineRemediationDeferredReason, controlplanev1.MachineCannotBeRemediatedReason
 	if v, ok := s.cp.Annotations[controlplanev1.RemediationInProgressAnnotation]; ok {
@@ -196,8 +196,10 @@ func (r *ChalkosControlPlaneReconciler) remediationGate(ctx context.Context, s *
 		// The Machine's deletion reconciles again.
 		return data, deferred, fmt.Sprintf("Waiting for the Machine %s, being deleted, to go", s.deleting[0].Name), ctrl.Result{}, nil
 	}
-	// Every remediation starts a new sequence of retries.
-	data = remediationData{Machine: m.Name, Timestamp: metav1.NewTime(r.clock().Now().UTC().Truncate(time.Second))}
+	var wait time.Duration
+	if data, reason, message, wait = r.retryLimits(ctx, s, m); reason != "" {
+		return data, reason, message, ctrl.Result{RequeueAfter: wait}, nil
+	}
 	if s.held == "" {
 		res = r.checkReplacement(ctx, s, m)
 	}
@@ -226,6 +228,54 @@ func (r *ChalkosControlPlaneReconciler) remediationGate(ctx context.Context, s *
 		return data, cannot, "Removing the Machine would leave etcd without a healthy quorum: " + why, ctrl.Result{RequeueAfter: machineutil.RetryAfter}, nil
 	}
 	return data, "", "", ctrl.Result{}, nil
+}
+
+// retryLimits decides, as Cluster API's own control plane does, whether remediating the Machine m
+// starts a new sequence of retries or retries the last one, and returns the remediation to
+// record. A Machine without RemediationForAnnotation, or not up to date, starts a sequence; so
+// does one that turned unhealthy minHealthyPeriodSeconds or more after the remediation it records.
+// Otherwise it is a retry: within retryPeriodSeconds of that remediation it is deferred until the
+// period ends, which wait says; at maxRetry retries it cannot be remediated; else the count rises.
+// A record that cannot be read starts a sequence.
+func (r *ChalkosControlPlaneReconciler) retryLimits(ctx context.Context, s *scope, m *clusterv1.Machine) (data remediationData, reason, message string, wait time.Duration) {
+	now := r.clock().Now().UTC().Truncate(time.Second)
+	data = remediationData{Machine: m.Name, Timestamp: metav1.NewTime(now)}
+	v, ok := m.Annotations[controlplanev1.RemediationForAnnotation]
+	if !ok || s.outOfDate(m) != "" {
+		return data, "", "", 0
+	}
+	last, err := remediationDataOf(v)
+	if err != nil {
+		ctrl.LoggerFrom(ctx).Info("Starting a new sequence of remediations: the Machine's record cannot be read", "machine", m.Name, "error", err.Error())
+		return data, "", "", 0
+	}
+	spec := s.cp.Spec.Remediation
+	minHealthy := time.Duration(ptr.Deref(spec.MinHealthyPeriodSeconds, controlplanev1.DefaultMinHealthyPeriodSeconds)) * time.Second
+	retryPeriod := time.Duration(ptr.Deref(spec.RetryPeriodSeconds, 0)) * time.Second
+	// Without a time, both periods have passed.
+	lastTime := now.Add(-2 * max(minHealthy, retryPeriod))
+	if !last.Timestamp.IsZero() {
+		lastTime = last.Timestamp.Time
+	}
+	unhealthySince := now
+	if c := conditions.Get(m, clusterv1.MachineHealthCheckSucceededCondition); c != nil && c.Status == metav1.ConditionFalse && !c.LastTransitionTime.IsZero() {
+		unhealthySince = c.LastTransitionTime.Time
+	}
+	if !unhealthySince.Before(lastTime.Add(minHealthy)) {
+		return data, "", "", 0
+	}
+	data.RetryCount = last.RetryCount
+	if end := lastTime.Add(retryPeriod); end.After(now) {
+		return data, controlplanev1.MachineRemediationDeferredReason,
+			fmt.Sprintf("The Machine is not remediated yet: the remediation of %s, which it replaced, was less than %s ago (retryPeriodSeconds)", last.Machine, retryPeriod),
+			end.Sub(now)
+	}
+	if spec.MaxRetry != nil && data.RetryCount >= int(*spec.MaxRetry) {
+		return data, controlplanev1.MachineCannotBeRemediatedReason,
+			fmt.Sprintf("The Machine is not remediated: its remediation was retried %d times, as many as maxRetry allows", data.RetryCount), 0
+	}
+	data.RetryCount++
+	return data, "", "", 0
 }
 
 // otherComponentsHealthy tells whether a control-plane Machine other than m, not being deleted,
@@ -384,4 +434,34 @@ func setRemediating(s *scope) {
 	}
 	conditions.Set(s.cp, metav1.Condition{Type: controlplanev1.RemediatingCondition, Status: metav1.ConditionTrue,
 		Reason: controlplanev1.RemediatingReason, Message: machineutil.Truncate(c.Message)})
+}
+
+// setLastRemediation records in status.lastRemediation the remediation in progress, or else the
+// latest one a Machine's RemediationForAnnotation records, as Cluster API's own control plane
+// does. Records that cannot be read are skipped.
+func setLastRemediation(s *scope) {
+	var last *remediationData
+	if v, ok := s.cp.Annotations[controlplanev1.RemediationInProgressAnnotation]; ok {
+		if d, err := remediationDataOf(v); err == nil {
+			last = &d
+		}
+	}
+	if last == nil {
+		for _, ms := range [][]clusterv1.Machine{s.machines, s.deleting} {
+			for i := range ms {
+				v, ok := ms[i].Annotations[controlplanev1.RemediationForAnnotation]
+				if !ok {
+					continue
+				}
+				if d, err := remediationDataOf(v); err == nil && (last == nil || last.Timestamp.Before(&d.Timestamp)) {
+					last = &d
+				}
+			}
+		}
+	}
+	if last != nil {
+		s.cp.Status.LastRemediation = controlplanev1.LastRemediationStatus{
+			Machine: last.Machine, Time: last.Timestamp, RetryCount: ptr.To(int32(last.RetryCount)),
+		}
+	}
 }
