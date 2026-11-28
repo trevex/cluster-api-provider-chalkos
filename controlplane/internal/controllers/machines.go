@@ -231,6 +231,9 @@ func (r *ChalkosControlPlaneReconciler) createMachine(ctx context.Context, s *sc
 		Spec: clusterv1.MachineSpec{
 			ClusterName: s.cluster.Name,
 			Version:     cp.Spec.Version,
+			// The Machine's Ready waits for its control plane's health, as with Cluster API's own
+			// control plane.
+			ReadinessGates: slices.Clone(controlplanev1.MachineReadinessGates),
 			Bootstrap: clusterv1.Bootstrap{ConfigRef: clusterv1.ContractVersionedObjectReference{
 				APIGroup: bootstrapv1.GroupVersion.Group, Kind: "ChalkosConfig", Name: name,
 			}},

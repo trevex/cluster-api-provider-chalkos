@@ -52,6 +52,7 @@ import (
 
 	kubernetesv1 "github.com/trevex/chalkos/pkg/api/kubernetes/v1"
 	nodev1 "github.com/trevex/chalkos/pkg/api/node/v1"
+	sdkkubernetes "github.com/trevex/chalkos/pkg/sdk/layers/kubernetes"
 
 	bootstrapv1 "github.com/trevex/cluster-api-provider-chalkos/bootstrap/api/v1alpha1"
 	controlplanev1 "github.com/trevex/cluster-api-provider-chalkos/controlplane/api/v1alpha1"
@@ -220,7 +221,8 @@ func (e *env) wantMachines(n int) []clusterv1.Machine {
 }
 
 // provision gives the Machine, as it is now, the InternalIP addr, marks its ChalkosConfig Ready and
-// installed, and serves the machine at addr installed as its node, in the phase.
+// installed, and serves the machine at addr installed as its node, in the phase, with healthy
+// static pods once bootstrapped.
 func (e *env) provision(m clusterv1.Machine, addr string, phase kubernetesv1.Phase) {
 	e.t.Helper()
 	if err := testClient.Get(e.t.Context(), client.ObjectKeyFromObject(&m), &m); err != nil {
@@ -239,14 +241,35 @@ func (e *env) provision(m clusterv1.Machine, addr string, phase kubernetesv1.Pha
 	if err := testClient.Status().Update(e.t.Context(), &cfg); err != nil {
 		e.t.Fatal(err)
 	}
-	e.fake.Set(addr, nodetest.Node{Name: m.Name, Status: &kubernetesv1.StatusResponse{Phase: phase}})
+	e.fake.Set(addr, nodetest.Node{Name: m.Name, Status: nodeStatusOf(phase, false)})
 }
 
 // setStatus sets the Kubernetes status of the machine at addr.
 func (e *env) setStatus(addr string, phase kubernetesv1.Phase, addonsApplied bool) {
 	e.fake.Update(addr, func(n *nodetest.Node) {
-		n.Status = &kubernetesv1.StatusResponse{Phase: phase, AddonsApplied: addonsApplied}
+		n.Status = nodeStatusOf(phase, addonsApplied)
 	})
+}
+
+// currentPods are the static pods of a node whose control plane runs its config's images and is
+// Ready.
+func currentPods() []*kubernetesv1.ControlPlanePod {
+	return []*kubernetesv1.ControlPlanePod{
+		{Name: sdkkubernetes.APIServer, Image: "registry.k8s.io/kube-apiserver:" + version, Ready: true},
+		{Name: sdkkubernetes.ControllerManager, Image: "registry.k8s.io/kube-controller-manager:" + version, Ready: true},
+		{Name: sdkkubernetes.Scheduler, Image: "registry.k8s.io/kube-scheduler:" + version, Ready: true},
+		{Name: sdkkubernetes.Etcd, Image: "registry.k8s.io/etcd:3.7.0-0", Ready: true},
+	}
+}
+
+// nodeStatusOf is a node's Kubernetes status in the phase; a bootstrapped node reports healthy
+// static pods, as one whose control plane runs.
+func nodeStatusOf(phase kubernetesv1.Phase, addonsApplied bool) *kubernetesv1.StatusResponse {
+	st := &kubernetesv1.StatusResponse{Phase: phase, AddonsApplied: addonsApplied}
+	if phase == kubernetesv1.Phase_PHASE_BOOTSTRAPPED {
+		st.ControlPlaneStaticPods = currentPods()
+	}
+	return st
 }
 
 // bootstrapsTo makes a bootstrap of the machine at addr bootstrap it and apply the add-ons.

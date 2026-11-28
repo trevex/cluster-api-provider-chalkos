@@ -183,7 +183,8 @@ func (r *ChalkosControlPlaneReconciler) Reconcile(ctx context.Context, req ctrl.
 		conditionlog.Changes(ctrl.LoggerFrom(ctx), before, cp.Status.Conditions,
 			controlplanev1.InitializedCondition, controlplanev1.AvailableCondition,
 			controlplanev1.ScalingUpCondition, controlplanev1.MachinesReadyCondition,
-			controlplanev1.ScalingDownCondition, controlplanev1.RollingOutCondition, controlplanev1.DeletingCondition)
+			controlplanev1.ScalingDownCondition, controlplanev1.RollingOutCondition, controlplanev1.EtcdClusterHealthyCondition,
+			controlplanev1.ControlPlaneComponentsHealthyCondition, controlplanev1.DeletingCondition)
 		if err := s.patch(ctx); err != nil {
 			rerr = kerrors.NewAggregate([]error{rerr, err})
 		}
@@ -262,7 +263,8 @@ func (s *scope) patch(ctx context.Context) error {
 		patch.WithOwnedConditions{Conditions: []string{
 			controlplanev1.AvailableCondition, controlplanev1.InitializedCondition,
 			controlplanev1.MachinesReadyCondition, controlplanev1.ScalingUpCondition,
-			controlplanev1.ScalingDownCondition, controlplanev1.RollingOutCondition, controlplanev1.DeletingCondition,
+			controlplanev1.ScalingDownCondition, controlplanev1.RollingOutCondition,
+			controlplanev1.EtcdClusterHealthyCondition, controlplanev1.ControlPlaneComponentsHealthyCondition, controlplanev1.DeletingCondition,
 		}},
 		patch.WithStatusObservedGeneration{})
 }
@@ -337,6 +339,7 @@ func (r *ChalkosControlPlaneReconciler) reconcile(ctx context.Context, s *scope)
 	if !s.cluster.Spec.ControlPlaneEndpoint.IsValid() {
 		// The Cluster's watch reconciles again once the endpoint is set.
 		s.notInitialized(controlplanev1.NotInitializedReason, "The Cluster has no controlPlaneEndpoint yet")
+		setAggregatesUnknown(s, waitingForEndpoint)
 		return ctrl.Result{}, nil
 	}
 	owner := metav1.OwnerReference{APIVersion: controlPlaneKind.GroupVersion().String(), Kind: controlPlaneKind.Kind, Name: s.cp.Name, UID: s.cp.UID}
@@ -349,6 +352,10 @@ func (r *ChalkosControlPlaneReconciler) reconcile(ctx context.Context, s *scope)
 		return ctrl.Result{}, err
 	}
 	guarded := r.guard(ctx, s)
+	health, err := r.reconcileHealth(ctx, s, sec)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 	res, err := r.initialize(ctx, s, sec)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -367,6 +374,7 @@ func (r *ChalkosControlPlaneReconciler) reconcile(ctx context.Context, s *scope)
 		return ctrl.Result{}, err
 	}
 	res = earliest(earliest(earliest(res, down), roll), earliest(guarded, earliest(r.untilRolloutAfter(s), r.observeFiles(ctx, s))))
+	res = earliest(res, health)
 	if !s.initialized() {
 		return res, nil
 	}

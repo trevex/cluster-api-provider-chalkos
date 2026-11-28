@@ -124,8 +124,8 @@ func (r *ChalkosControlPlaneReconciler) untilRolloutAfter(s *scope) ctrl.Result 
 
 // syncMachines brings each Machine that is not being deleted in line with the ChalkosControlPlane
 // where that needs no new Machine: the machine template's labels and annotations, the spec hash
-// of a Machine made before Machines carried one, and its UpToDate condition. Labels and
-// annotations the template no longer names stay.
+// of a Machine made before Machines carried one, the readiness gates it lacks, and its UpToDate
+// condition. Labels and annotations the template no longer names stay.
 func (r *ChalkosControlPlaneReconciler) syncMachines(ctx context.Context, s *scope) error {
 	labels := machineLabels(s.cp, s.cluster.Name)
 	annotations := templateAnnotations(s.cp)
@@ -141,6 +141,7 @@ func (r *ChalkosControlPlaneReconciler) syncMachines(ctx context.Context, s *sco
 		}
 		changed = setMeta(&m.Labels, labels) || changed
 		changed = setMeta(&m.Annotations, annotations) || changed
+		changed = addReadinessGates(m) || changed
 		want := metav1.Condition{Type: clusterv1.MachineUpToDateCondition, Status: metav1.ConditionTrue, Reason: clusterv1.MachineUpToDateReason}
 		if why := s.outOfDate(m); why != "" {
 			want.Status, want.Reason, want.Message = metav1.ConditionFalse, clusterv1.MachineNotUpToDateReason, why
