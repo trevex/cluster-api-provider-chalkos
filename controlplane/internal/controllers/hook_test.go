@@ -744,3 +744,61 @@ func TestWaitingHookIgnoresVaryingDialErrors(t *testing.T) {
 		t.Error("a waiting pass wrote the ChalkosControlPlane or the Machine")
 	}
 }
+
+// A control plane that leaves names the Machine Cluster API's own control plane would hand etcd's
+// leadership to: among the other joined Machines, one whose etcd member is healthy, then one a
+// MachineHealthCheck finds healthy, then one that is up to date, then the newest. Without another
+// joined Machine it names none. A peer that removes the member of a Machine that cannot be reached
+// names the same one.
+func TestLeaveNamesTheLeadershipTarget(t *testing.T) {
+	for name, tc := range map[string]struct {
+		setup func(e *env, ms []clusterv1.Machine, addrs map[string]string)
+		// want is the index of the Machine named, -1 for none; via is that of the Machine the
+		// leave or removal goes through.
+		want, via int
+	}{
+		"the newest": {nil, 2, 0},
+		"an unhealthy etcd member goes last": {func(e *env, ms []clusterv1.Machine, addrs map[string]string) {
+			e.setUnhealthy(ms, addrs, ms[2].Name)
+		}, 1, 0},
+		"a Machine a MachineHealthCheck finds unhealthy goes last": {func(e *env, ms []clusterv1.Machine, _ map[string]string) {
+			e.markHealthy(ms[0].Name)
+			e.markHealthy(ms[1].Name)
+			e.markUnhealthy(ms[2].Name, false)
+		}, 1, 0},
+		"an up-to-date Machine before a newer one that is not": {func(e *env, ms []clusterv1.Machine, _ map[string]string) {
+			e.stamp(ms[2].Name, "another-hash")
+		}, 1, 0},
+		"no other joined Machine": {func(e *env, ms []clusterv1.Machine, addrs map[string]string) {
+			for _, m := range ms[1:] {
+				e.fake.Update(addrs[m.Name], func(n *nodetest.Node) { n.StatusErr = nodetest.Unreachable(addrs[m.Name]) })
+			}
+		}, -1, 0},
+		"a removal through a peer": {func(e *env, ms []clusterv1.Machine, addrs map[string]string) {
+			e.fake.Update(addrs[ms[0].Name], func(n *nodetest.Node) { n.Err = nodetest.Unreachable(addrs[ms[0].Name]) })
+		}, 2, 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, 3, true)
+			ms, addrs := e.controlPlanes(3)
+			for _, m := range ms {
+				e.hold(m.Name)
+			}
+			if tc.setup != nil {
+				tc.setup(e, ms, addrs)
+			}
+			// The health conditions the hook reads are those of the pass before.
+			e.mustReconcile()
+			e.atHook(ms[0].Name)
+			e.mustReconcile()
+			want := ""
+			if tc.want >= 0 {
+				want = ms[tc.want].Name
+			}
+			n, _ := e.fake.Node(addrs[ms[tc.via].Name])
+			if len(n.HandOffTo) == 0 || n.HandOffTo[len(n.HandOffTo)-1] != want {
+				t.Errorf("the leave named %q, want %q", n.HandOffTo, want)
+			}
+		})
+	}
+}
