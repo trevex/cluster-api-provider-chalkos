@@ -35,7 +35,9 @@ import (
 )
 
 // ownsMember tells whether one of the control plane's Machines, those being deleted included,
-// owns the etcd member: by its name, or at one of the Machine's peer URLs.
+// owns the etcd member: by its name, or at one of the Machine's peer URLs. A member with another
+// name at a Machine's address counts as the Machine's too, so that a member at a Machine's address
+// is never removed.
 func (s *scope) ownsMember(mem *kubernetesv1.EtcdMember) bool {
 	for _, ms := range [][]clusterv1.Machine{s.machines, s.deleting} {
 		for i := range ms {
@@ -57,7 +59,8 @@ func (s *scope) ownsMember(mem *kubernetesv1.EtcdMember) bool {
 // removed: it may be that of a Machine that joins. A pass that waits changes nothing.
 func (r *ChalkosControlPlaneReconciler) removeOrphanMember(ctx context.Context, s *scope, sec clustersecrets.Secrets) (ctrl.Result, error) {
 	if !s.initialized() || s.stepped || len(s.deleting) > 0 {
-		// A Machine's deletion reconciles again once it is gone.
+		// A Machine's deletion reconciles again once it is gone. The step runs before any other
+		// that sets s.stepped; the check keeps it safe should the steps be reordered.
 		return ctrl.Result{}, nil
 	}
 	members, why := r.listMembers(ctx, s, sec, "")
@@ -106,9 +109,15 @@ func (r *ChalkosControlPlaneReconciler) removeOrphanMember(ctx context.Context, 
 		err := r.Node.EtcdRemoveMember(callCtx, addr, sec, via.Name, id, "")
 		cancel()
 		if err == nil || connect.CodeOf(err) == connect.CodeNotFound {
-			log.Info("Removed an etcd member no Machine owns", "id", id, "through", via.Name)
-			machineutil.Event(r.Recorder, s.cp, nil, corev1.EventTypeNormal, "EtcdMemberRemoved", "RemoveEtcdMember",
-				"Removed the etcd member %s (%s), which no Machine owns, through %s", orphan.GetName(), id, via.Name)
+			if err == nil {
+				log.Info("Removed an etcd member no Machine owns", "id", id, "through", via.Name)
+				machineutil.Event(r.Recorder, s.cp, nil, corev1.EventTypeNormal, "EtcdMemberRemoved", "RemoveEtcdMember",
+					"Removed the etcd member %s (%s), which no Machine owns, through %s", orphan.GetName(), id, via.Name)
+			} else {
+				log.Info("An etcd member no Machine owns is gone", "id", id, "through", via.Name)
+				machineutil.Event(r.Recorder, s.cp, nil, corev1.EventTypeNormal, "EtcdMemberRemoved", "RemoveEtcdMember",
+					"The etcd member %s (%s), which no Machine owns, is gone", orphan.GetName(), id)
+			}
 			s.memberLists = nil
 			s.stepped = true
 			// No watch reports etcd's members; the requeue reads them again.

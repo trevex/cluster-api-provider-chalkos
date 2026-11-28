@@ -21,9 +21,11 @@ import (
 	"strings"
 	"testing"
 
+	"connectrpc.com/connect/v2"
 	"google.golang.org/protobuf/proto"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 
@@ -102,7 +104,89 @@ func TestOrphanMembersAreRemovedOneAtATime(t *testing.T) {
 	}
 }
 
-// A member no Machine owns stays while a Machine is being deleted, is created or joins, while
+// An unhealthy member no Machine owns, as that of a lost node, is removed.
+func TestUnhealthyOrphanMemberIsRemoved(t *testing.T) {
+	e := newEnv(t, 3, true)
+	ms, addrs := e.controlPlanes(3)
+	lost := proto.CloneOf(orphanMember)
+	lost.Unhealthy = "context deadline exceeded"
+	e.addMember(ms, addrs, lost)
+	e.mustReconcile()
+	if got := e.removed(ms, addrs); !slices.Equal(got, []string{"99"}) {
+		t.Fatalf("removed %v, want the unhealthy orphan 99", got)
+	}
+}
+
+// A member no Machine owns that etcd no longer lists when it is removed is reported as gone.
+func TestOrphanMemberGoneMeanwhile(t *testing.T) {
+	e := newEnv(t, 3, true)
+	rec := events.NewFakeRecorder(50)
+	e.r.Recorder = rec
+	ms, addrs := e.controlPlanes(3)
+	e.addMember(ms, addrs, orphanMember)
+	for _, m := range ms {
+		e.fake.Update(addrs[m.Name], func(n *nodetest.Node) {
+			n.EtcdRemoveMember = func(member string) error {
+				return connect.NewError(connect.CodeNotFound, "etcd has no member "+member).WithRemote()
+			}
+		})
+	}
+	e.mustReconcile()
+	if !slices.ContainsFunc(drain(rec), func(ev string) bool { return strings.Contains(ev, "EtcdMemberRemoved") && strings.Contains(ev, "lost (99)") && strings.Contains(ev, "is gone") }) {
+		t.Error("no event reports the member gone")
+	}
+}
+
+// A reconcile that removes a member creates no Machine; the next one does.
+func TestOrphanRemovalIsThePassStep(t *testing.T) {
+	e := newEnv(t, 3, true)
+	ms, addrs := e.controlPlanes(3)
+	e.setReplicas(5)
+	e.addMember(ms, addrs, orphanMember)
+	e.mustReconcile()
+	if got := e.removed(ms, addrs); !slices.Equal(got, []string{"99"}) {
+		t.Fatalf("removed %v, want the orphan 99", got)
+	}
+	e.wantMachines(3)
+	e.mustReconcile()
+	e.wantMachines(4)
+}
+
+// A member no Machine owns stays while a Machine being deleted has already left etcd.
+func TestOrphanMemberIsKeptWhileAMachineThatLeftIsDeleted(t *testing.T) {
+	e := newEnv(t, 3, true)
+	ms, addrs := e.controlPlanes(3)
+	e.deleteHeld(ms[2].Name)
+	e.setMembers(ms[:2], addrs)
+	e.addMember(ms[:2], addrs, orphanMember)
+	e.mustReconcile()
+	if got := e.removed(ms, addrs); len(got) != 0 {
+		t.Errorf("removed %v", got)
+	}
+}
+
+// A member no Machine owns stays while the control plane is not initialized.
+func TestOrphanMemberIsKeptBeforeInitialization(t *testing.T) {
+	e := newEnv(t, 3, true)
+	ms, addrs := e.controlPlanes(3)
+	e.addMember(ms, addrs, orphanMember)
+	// The bootstrapped node has not applied the add-ons, so the control plane stays uninitialized.
+	cp := e.cp()
+	e.setStatus(addrs[cp.Status.BootstrappedMachine], kubernetesv1.Phase_PHASE_BOOTSTRAPPED, false)
+	cp.Status.Initialization.ControlPlaneInitialized = nil
+	if err := testClient.Status().Update(e.t.Context(), cp); err != nil {
+		t.Fatal(err)
+	}
+	e.mustReconcile()
+	if ptr.Deref(e.cp().Status.Initialization.ControlPlaneInitialized, false) {
+		t.Fatal("the control plane is initialized")
+	}
+	if got := e.removed(ms, addrs); len(got) != 0 {
+		t.Errorf("removed %v", got)
+	}
+}
+
+// A member no Machine owns stays while a Machine is being deleted, has not joined or joins, while
 // the members left would not be one healthy voter per Machine or no quorum, and a member without a
 // name or at a Machine's peer URL is never removed. A pass that waits writes nothing.
 func TestOrphanMemberIsKept(t *testing.T) {
@@ -117,7 +201,7 @@ func TestOrphanMemberIsKept(t *testing.T) {
 			e.deleteHeld(ms[2].Name)
 			return ms, addrs
 		}},
-		"a Machine is created": {setup: func(e *env) ([]clusterv1.Machine, map[string]string) {
+		"a Machine created earlier has not joined": {setup: func(e *env) ([]clusterv1.Machine, map[string]string) {
 			ms, addrs := e.controlPlanes(3)
 			e.setReplicas(5)
 			e.mustReconcile()
@@ -169,15 +253,20 @@ func TestOrphanMemberIsKept(t *testing.T) {
 }
 
 // A Machine owns a member of its name or at one of its peer URLs, a Machine being deleted
-// included; a member without a name is owned only at a peer URL.
+// included, at an IPv6 address or at any address of a dual-stack Machine; a member without a name
+// is owned only at a peer URL.
 func TestOwnsMember(t *testing.T) {
-	machine := func(name, addr string) clusterv1.Machine {
-		return clusterv1.Machine{
-			ObjectMeta: metav1.ObjectMeta{Name: name},
-			Status:     clusterv1.MachineStatus{Addresses: clusterv1.MachineAddresses{{Type: clusterv1.MachineInternalIP, Address: addr}}},
+	machine := func(name string, addrs ...string) clusterv1.Machine {
+		m := clusterv1.Machine{ObjectMeta: metav1.ObjectMeta{Name: name}}
+		for _, a := range addrs {
+			m.Status.Addresses = append(m.Status.Addresses, clusterv1.MachineAddress{Type: clusterv1.MachineInternalIP, Address: a})
 		}
+		return m
 	}
-	s := &scope{machines: []clusterv1.Machine{machine("a", "10.0.0.1")}, deleting: []clusterv1.Machine{machine("d", "10.0.0.4")}}
+	s := &scope{
+		machines: []clusterv1.Machine{machine("a", "10.0.0.1"), machine("six", "fd00::1"), machine("dual", "10.0.0.5", "fd00::5")},
+		deleting: []clusterv1.Machine{machine("d", "10.0.0.4")},
+	}
 	for _, tc := range []struct {
 		mem  *kubernetesv1.EtcdMember
 		want bool
@@ -187,6 +276,10 @@ func TestOwnsMember(t *testing.T) {
 		{&kubernetesv1.EtcdMember{Learner: true, PeerUrls: []string{"https://10.0.0.1:2380"}}, true},
 		{&kubernetesv1.EtcdMember{Name: "d"}, true},
 		{&kubernetesv1.EtcdMember{Learner: true, PeerUrls: []string{"https://10.0.0.4:2380"}}, true},
+		{&kubernetesv1.EtcdMember{Name: "renamed", PeerUrls: []string{"https://[fd00::1]:2380"}}, true},
+		{&kubernetesv1.EtcdMember{Learner: true, PeerUrls: []string{"https://[fd00::5]:2380"}}, true},
+		{&kubernetesv1.EtcdMember{Name: "renamed", PeerUrls: []string{"https://10.0.0.5:2380"}}, true},
+		{&kubernetesv1.EtcdMember{Name: "lost", PeerUrls: []string{"https://[fd00::9]:2380"}}, false},
 		{&kubernetesv1.EtcdMember{Name: "lost", PeerUrls: []string{"https://10.0.9.9:2380"}}, false},
 		{&kubernetesv1.EtcdMember{Learner: true, PeerUrls: []string{"https://10.0.9.9:2380"}}, false},
 	} {
