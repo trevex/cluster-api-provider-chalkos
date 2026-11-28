@@ -397,11 +397,11 @@ spec:
     unhealthyNodeConditions:
     - type: Ready
       status: Unknown
-      timeoutSeconds: 300
+      timeoutSeconds: 900
     unhealthyMachineConditions:
     - type: EtcdMemberHealthy
       status: "False"
-      timeoutSeconds: 300
+      timeoutSeconds: 600
 ```
 
 Keep `nodeStartupTimeoutSeconds` and the timeout of `EtcdMemberHealthy` longer than a Machine takes
@@ -468,7 +468,7 @@ API's own control plane uses, so a MachineHealthCheck written for it works uncha
 | Condition | From | Reasons |
 | --- | --- | --- |
 | `EtcdMemberHealthy` | etcd's members, as the first control plane that answers lists them | `Healthy`; `NotHealthy`: no member, a learner, or a member that does not answer; `InspectionFailed`: the Machine is not installed, or no control plane lists the members; `Deleting` |
-| `APIServerPodHealthy`, `ControllerManagerPodHealthy`, `SchedulerPodHealthy`, `EtcdPodHealthy` | the node's static pods, as chalkd reports them | `Running`: the pod is Ready; `Provisioning`: the pod is not Ready, or the Machine has not joined the cluster; `DoesNotExist`: no mirror pod; `InspectionFailed`: the Machine is not installed, the node does not answer, its Node's `Ready` is `Unknown`, or it reports no such pod; `Deleting` |
+| `APIServerPodHealthy`, `ControllerManagerPodHealthy`, `SchedulerPodHealthy`, `EtcdPodHealthy` | the node's static pods, as chalkd reports them | `Running`: the pod is Ready; `Provisioning`: the pod is not Ready, or the node has not bootstrapped or joined the cluster; `DoesNotExist`: no mirror pod; `InspectionFailed`: the Machine is not installed, the node does not answer, its Node's `Ready` is `Unknown`, or it reports no such pod; `Deleting` |
 
 A Ready pod reads as `Running` even while it runs another image than the node's config names, as
 with Cluster API's own control plane; a roll replaces such a Machine. A Machine being deleted
@@ -482,8 +482,20 @@ after 15 seconds, so a node that does not answer delays a pass by that much at m
 Each control-plane Machine carries these five conditions as `spec.readinessGates`, so its `Ready`
 condition includes them, as with Cluster API's own control plane. A new Machine has the gates from
 the start. A Machine made before the control plane set them gets each gate once the control plane
-has set its condition, so its `Ready` does not turn `False` for a condition that is not reported
-yet.
+has inspected its condition, that is, once the condition is set with a reason other than
+`InspectionFailed`, so its `Ready` does not turn `False` for a condition that is not reported.
+A gate, once added, stays.
+
+This release expects its control-plane nodes to run chalkos v0.12.0 images or newer. chalkd on
+older images reports no static pods, so the four pod conditions of their Machines stay `Unknown`
+with the reason `InspectionFailed` and `ControlPlaneComponentsHealthy` is not `True`. Until those
+Machines are rolled to a newer `spec.image`:
+
+- An existing Machine on an older image keeps its `Ready`, since it gets no gate for a pod
+  condition that was never inspected. It does get the `EtcdMemberHealthy` gate.
+- A new Machine on an older image has all five gates from the start, so it never turns `Ready`.
+- No other Machine counts as having healthy control-plane components, so remediation refuses with
+  `CannotBeRemediated`.
 
 The ChalkosControlPlane sums them up in two conditions:
 
