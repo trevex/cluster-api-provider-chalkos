@@ -184,6 +184,36 @@ func TestRemediationBeforeInitialization(t *testing.T) {
 	}
 }
 
+// A pass that remediates the only Machine of a control plane that is not initialized neither
+// bootstraps it nor marks the control plane initialized, though its node could be bootstrapped:
+// the Machine is going.
+func TestRemediationBeforeInitializationDoesNotBootstrap(t *testing.T) {
+	const addr = "10.0.0.1"
+	e := newEnv(t, 1, true)
+	e.serveImage()
+	e.setFiles(clusterFile("lab.local"), systemDiskFile)
+	e.mustReconcile()
+	first := e.wantMachines(1)[0]
+	e.hold(first.Name)
+	e.provision(first, addr, kubernetesv1.Phase_PHASE_WAITING)
+	e.bootstrapsTo(addr)
+	e.markUnhealthy(first.Name, true)
+	e.mustReconcile()
+	if got := e.deleted(); !slices.Equal(got, []string{first.Name}) {
+		t.Fatalf("deleted %v, want the first Machine", got)
+	}
+	if n := e.bootstraps(addr); n != 0 {
+		t.Errorf("%d bootstraps of the remediated Machine", n)
+	}
+	cp := e.cp()
+	if ptr.Deref(cp.Status.Initialization.ControlPlaneInitialized, false) {
+		t.Fatal("the control plane is initialized on the remediated Machine")
+	}
+	if cp.Status.BootstrappedMachine != "" {
+		t.Errorf("bootstrapped Machine %q, want none", cp.Status.BootstrappedMachine)
+	}
+}
+
 // Each gate keeps the unhealthy Machine, with its reason, and the MachineHealthCheck's verdict; a
 // waiting pass writes nothing. A pass that removed an etcd member leaves the Machine as it is.
 func TestRemediationGates(t *testing.T) {

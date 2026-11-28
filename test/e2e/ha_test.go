@@ -52,7 +52,8 @@ const controlPlaneLabel = "node-role.kubernetes.io/control-plane"
 // scales the workers away, remediates a control plane whose VM stops, rolls the control plane with
 // maxSurge 1 and with maxSurge 0, and scales it back to one. Each step waits until the Machines'
 // nodes are Ready and etcd lists one healthy member per control plane, and the removed control
-// planes are revoked, oldest first, their Nodes gone. It needs about 12 GiB for its VMs at the peak: four control planes while a roll surges.
+// planes are revoked, oldest first, their Nodes gone. It needs about 12 GiB for its VMs at the
+// peak: four control planes while a roll surges.
 func TestHA(t *testing.T) {
 	l := newLab(t)
 	ctx := t.Context()

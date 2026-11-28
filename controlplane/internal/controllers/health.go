@@ -338,13 +338,16 @@ func (r *ChalkosControlPlaneReconciler) setMachineConditions(ctx context.Context
 }
 
 // addReadinessGates adds to the Machine the gates of controlplanev1.MachineReadinessGates it
-// lacks and whose conditions it carries already, keeping its others, and tells whether it added
-// any. A Machine made before the control plane set these conditions gets each gate once the
-// condition is set, so that its Ready does not turn False for a condition not yet reported.
+// lacks and whose conditions it carries already with a reason other than InspectionFailed,
+// keeping its others, and tells whether it added any. A Machine made before the control plane set
+// these conditions gets each gate once the condition is inspected, so that its Ready does not
+// turn False for a condition not yet reported, as on a node whose image reports no static pods.
+// A gate once added stays.
 func addReadinessGates(m *clusterv1.Machine) bool {
 	added := false
 	for _, g := range controlplanev1.MachineReadinessGates {
-		if conditions.Has(m, g.ConditionType) && !slices.ContainsFunc(m.Spec.ReadinessGates, func(h clusterv1.MachineReadinessGate) bool { return h.ConditionType == g.ConditionType }) {
+		c := conditions.Get(m, g.ConditionType)
+		if c != nil && c.Reason != clusterv1.InspectionFailedReason && !slices.ContainsFunc(m.Spec.ReadinessGates, func(h clusterv1.MachineReadinessGate) bool { return h.ConditionType == g.ConditionType }) {
 			m.Spec.ReadinessGates = append(m.Spec.ReadinessGates, g)
 			added = true
 		}

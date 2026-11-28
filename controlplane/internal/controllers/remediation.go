@@ -164,9 +164,24 @@ func (r *ChalkosControlPlaneReconciler) reconcileRemediation(ctx context.Context
 		return ctrl.Result{}, err
 	}
 	s.removing = fmt.Sprintf("the unhealthy Machine %s is deleted to be replaced", m.Name)
+	s.markDeleting(m.Name, r.clock().Now())
 	s.stepped = true
 	// The Machine's deletion reconciles again.
 	return ctrl.Result{}, nil
+}
+
+// markDeleting moves the control plane's Machine of the name from s.machines to s.deleting, as the
+// next listing finds it once it was deleted at now, so that the later steps of this reconcile do
+// not work on it.
+func (s *scope) markDeleting(name string, now time.Time) {
+	i := slices.IndexFunc(s.machines, func(m clusterv1.Machine) bool { return m.Name == name })
+	if i < 0 {
+		return
+	}
+	m := s.machines[i]
+	m.DeletionTimestamp = &metav1.Time{Time: now}
+	s.machines = slices.Delete(s.machines, i, i+1)
+	s.deleting = append(s.deleting, m)
 }
 
 // remediationGate says why the Machine m is not remediated now, as the reason and message of its

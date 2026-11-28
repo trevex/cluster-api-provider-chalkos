@@ -92,8 +92,8 @@ type ChalkosControlPlaneReconciler struct {
 	Node node.Client
 	// BootstrapTimeout bounds one bootstrap call; zero is DefaultBootstrapTimeout.
 	BootstrapTimeout time.Duration
-	// healthTimeout, when set, replaces the const healthTimeout, for tests.
-	healthTimeout time.Duration
+	// readTimeoutOverride, when set, replaces the const healthTimeout, for tests.
+	readTimeoutOverride time.Duration
 	// MaxConcurrentReconciles is how many ChalkosControlPlanes are reconciled at once; zero is one.
 	MaxConcurrentReconciles int
 	// WatchFilterValue, when set, limits the controller to objects whose
@@ -477,7 +477,9 @@ func (r *ChalkosControlPlaneReconciler) renewKubeconfig(ctx context.Context, s *
 }
 
 // initialize bootstraps the cluster on the first Machine once it is installed, and marks the
-// control plane initialized once that node applied the cluster's add-ons.
+// control plane initialized once that node applied the cluster's add-ons. It waits while this
+// reconcile took a step already, as a remediation that deleted the first Machine: the step
+// reconciles again.
 //
 // The Machine is recorded before the call, so that no later reconcile bootstraps another one.
 // When the record is lost, as when the status write after the record fails, a later reconcile
@@ -487,7 +489,7 @@ func (r *ChalkosControlPlaneReconciler) renewKubeconfig(ctx context.Context, s *
 // initialized: its etcd went with it, and a new first Machine cannot start a second cluster
 // beside one that answers.
 func (r *ChalkosControlPlaneReconciler) initialize(ctx context.Context, s *scope, sec clustersecrets.Secrets) (ctrl.Result, error) {
-	if s.initialized() {
+	if s.initialized() || s.stepped {
 		return ctrl.Result{}, nil
 	}
 	if name := s.cp.Status.BootstrappedMachine; name != "" && s.machine(name) == nil {
@@ -608,7 +610,7 @@ func (r *ChalkosControlPlaneReconciler) readStatus(ctx context.Context, m *clust
 // readTimeout bounds one read of a node's status, and one listing of etcd's members through a
 // node: healthTimeout, unless a test sets another.
 func (r *ChalkosControlPlaneReconciler) readTimeout() time.Duration {
-	return cmp.Or(r.healthTimeout, healthTimeout)
+	return cmp.Or(r.readTimeoutOverride, healthTimeout)
 }
 
 // installed tells whether the Machine's ChalkosConfig reports the machine installed and the

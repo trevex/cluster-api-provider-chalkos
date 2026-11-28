@@ -247,31 +247,54 @@ func TestEtcdClusterHealthUnknown(t *testing.T) {
 }
 
 // New control-plane Machines carry the readiness gates of Cluster API's own control plane; an
-// existing Machine gets the ones it lacks in place and keeps its others.
+// existing Machine keeps its others and gets each one it lacks in place once its condition was
+// inspected, so a node whose image reports no static pods keeps its Ready. A gate once added
+// stays.
 func TestReadinessGates(t *testing.T) {
+	const addr = "10.0.0.1"
 	e := newEnv(t, 1, true)
 	e.mustReconcile()
 	m := e.wantMachines(1)[0]
 	if !slices.Equal(m.Spec.ReadinessGates, controlplanev1.MachineReadinessGates) {
 		t.Fatalf("readiness gates %v, want %v", m.Spec.ReadinessGates, controlplanev1.MachineReadinessGates)
 	}
-	m.Spec.ReadinessGates = []clusterv1.MachineReadinessGate{{ConditionType: "example.org/Ready"}}
-	if err := testClient.Update(t.Context(), &m); err != nil {
-		t.Fatal(err)
-	}
-	// The Machine carries no health condition yet, so it gets no gate until the control plane sets
-	// them, and its Ready does not wait for a condition not reported yet.
-	e.mustReconcile()
-	if gates := e.machine(m.Name).Spec.ReadinessGates; len(gates) != 1 {
-		t.Errorf("readiness gates %v before the health conditions are set, want only example.org/Ready", gates)
-	}
-	e.mustReconcile()
-	gates := e.machine(m.Name).Spec.ReadinessGates
-	for _, want := range append([]clusterv1.MachineReadinessGate{{ConditionType: "example.org/Ready"}}, controlplanev1.MachineReadinessGates...) {
-		if !slices.Contains(gates, want) {
-			t.Errorf("readiness gates %v lack %s", gates, want.ConditionType)
+	m = e.initialize(addr)
+	e.setMembers([]clusterv1.Machine{m}, map[string]string{m.Name: addr})
+	other := clusterv1.MachineReadinessGate{ConditionType: "example.org/Ready"}
+	wantGates := func(types ...string) {
+		t.Helper()
+		e.mustReconcile()
+		e.mustReconcile()
+		want := []clusterv1.MachineReadinessGate{other}
+		for _, typ := range types {
+			want = append(want, clusterv1.MachineReadinessGate{ConditionType: typ})
+		}
+		if got := e.machine(m.Name).Spec.ReadinessGates; !slices.Equal(got, want) {
+			t.Fatalf("readiness gates %v, want %v", got, want)
 		}
 	}
+
+	// The node's image reports no static pods: the pod conditions are InspectionFailed and get no
+	// gate, etcd's member is inspected and gets its gate.
+	e.setPods(addr, nil)
+	cur := e.machine(m.Name)
+	cur.Spec.ReadinessGates = []clusterv1.MachineReadinessGate{other}
+	if err := testClient.Update(t.Context(), cur); err != nil {
+		t.Fatal(err)
+	}
+	wantGates(controlplanev1.MachineEtcdMemberHealthyCondition)
+
+	e.setPods(addr, currentPods())
+	var all []string
+	for _, g := range controlplanev1.MachineReadinessGates {
+		if g.ConditionType != controlplanev1.MachineEtcdMemberHealthyCondition {
+			all = append(all, g.ConditionType)
+		}
+	}
+	wantGates(append([]string{controlplanev1.MachineEtcdMemberHealthyCondition}, all...)...)
+
+	e.setPods(addr, nil)
+	wantGates(append([]string{controlplanev1.MachineEtcdMemberHealthyCondition}, all...)...)
 	e.wantNoWrite()
 }
 
@@ -322,7 +345,7 @@ func TestHealthReadsInParallel(t *testing.T) {
 func TestHealthOfANodeThatNeverAnswers(t *testing.T) {
 	e := newEnv(t, 3, true)
 	ms, addrs := e.controlPlanes(3)
-	e.r.healthTimeout = 50 * time.Millisecond
+	e.r.readTimeoutOverride = 50 * time.Millisecond
 	e.fake.Update(addrs[ms[2].Name], func(n *nodetest.Node) {
 		n.KubernetesStatus = func(ctx context.Context) error {
 			<-ctx.Done()

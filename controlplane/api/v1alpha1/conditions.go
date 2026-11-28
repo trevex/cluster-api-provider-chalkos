@@ -224,13 +224,15 @@ const (
 // API's own control plane uses.
 const (
 	// MachineCannotBeRemediatedReason documents a Machine the control plane may not remediate now
-	// and that needs a change to be remediated: a control plane of one Machine, one whose removal
-	// loses etcd's quorum, or maxRetry reached.
+	// and that needs a change to be remediated: a control plane of one Machine, one with no other
+	// Machine whose control-plane components are healthy, one whose removal loses etcd's quorum, or
+	// maxRetry reached.
 	MachineCannotBeRemediatedReason = "CannotBeRemediated"
 
 	// MachineRemediationDeferredReason documents a Machine whose remediation waits: for another
-	// remediation, a Machine's deletion or join, retryPeriodSeconds, or a guard that keeps any
-	// replacement from being created.
+	// remediation, a Machine's deletion or join, etcd's members while they cannot be listed,
+	// retryPeriodSeconds, a guard that keeps any replacement from being created, or the image's
+	// check of the replacement's documents.
 	MachineRemediationDeferredReason = "RemediationDeferred"
 
 	// MachineRemediationMachineDeletingReason documents a Machine the control plane deleted to
@@ -248,8 +250,8 @@ const (
 	// voter, as a control plane lists etcd's members.
 	MachineEtcdMemberHealthyCondition = "EtcdMemberHealthy"
 
-	// MachineAPIServerPodHealthyCondition reports whether the Machine's kube-apiserver pod runs the
-	// cluster's image and is Ready, as chalkd reports it.
+	// MachineAPIServerPodHealthyCondition reports whether the Machine's kube-apiserver pod is
+	// Ready, as chalkd reports it.
 	MachineAPIServerPodHealthyCondition = "APIServerPodHealthy"
 
 	// MachineControllerManagerPodHealthyCondition reports the same of kube-controller-manager.
@@ -263,7 +265,8 @@ const (
 )
 
 // MachineReadinessGates are the conditions every control-plane Machine's Ready waits for, as
-// Cluster API's own control plane sets them with an etcd it manages.
+// Cluster API's own control plane sets them with an etcd it manages. A Machine made without
+// them gets each once its condition is inspected, as addReadinessGates in the controller tells.
 var MachineReadinessGates = []clusterv1.MachineReadinessGate{
 	{ConditionType: MachineAPIServerPodHealthyCondition},
 	{ConditionType: MachineControllerManagerPodHealthyCondition},
@@ -292,11 +295,11 @@ const (
 // Reasons for the APIServerPodHealthy, ControllerManagerPodHealthy, SchedulerPodHealthy and
 // EtcdPodHealthy conditions.
 const (
-	// MachinePodRunningReason documents a pod that runs the cluster's image and is Ready.
+	// MachinePodRunningReason documents a pod that is Ready.
 	MachinePodRunningReason = "Running"
 
-	// MachinePodProvisioningReason documents a pod that runs another image or is not Ready, or a
-	// Machine that has not joined the cluster yet.
+	// MachinePodProvisioningReason documents a pod that is not Ready, or a Machine whose node has
+	// not bootstrapped or joined the cluster.
 	MachinePodProvisioningReason = "Provisioning"
 
 	// MachinePodDoesNotExistReason documents a component without a mirror pod.

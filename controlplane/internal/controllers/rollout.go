@@ -148,12 +148,12 @@ func (r *ChalkosControlPlaneReconciler) syncMachines(ctx context.Context, s *sco
 		}
 		changed = setMeta(&m.Labels, labels) || changed
 		changed = setMeta(&m.Annotations, annotations) || changed
-		changed = addReadinessGates(m) || changed
 		want := metav1.Condition{Type: clusterv1.MachineUpToDateCondition, Status: metav1.ConditionTrue, Reason: clusterv1.MachineUpToDateReason}
 		if why := s.outOfDate(m); why != "" {
 			want.Status, want.Reason, want.Message = metav1.ConditionFalse, clusterv1.MachineNotUpToDateReason, why
 		}
-		if got := conditions.Get(m, want.Type); got == nil || got.Status != want.Status || got.Reason != want.Reason || got.Message != want.Message {
+		if got := conditions.Get(m, want.Type); got == nil || got.Status != want.Status || got.Reason != want.Reason || got.Message != want.Message ||
+			got.ObservedGeneration != m.Generation {
 			conditions.Set(m, want)
 			changed = true
 		}
