@@ -37,6 +37,21 @@ const ChalkosControlPlaneFinalizer = "controlplane.cluster.x-k8s.io/chalkoscontr
 // to date and is replaced.
 const SpecHashAnnotation = "controlplane.cluster.x-k8s.io/chalkos-spec-hash"
 
+// RemediationInProgressAnnotation is set on a ChalkosControlPlane between the deletion of an
+// unhealthy Machine it remediates and the creation of the Machine that replaces it, as Cluster
+// API's own control plane sets it. Its value is the remediation's JSON: {machine, timestamp,
+// retryCount}. The replacement takes it over as RemediationForAnnotation.
+const RemediationInProgressAnnotation = "controlplane.cluster.x-k8s.io/remediation-in-progress"
+
+// RemediationForAnnotation is set on a control-plane Machine that replaces a remediated one, with
+// RemediationInProgressAnnotation's value. When it turns unhealthy in turn, its remediation counts
+// as a retry of the same sequence.
+const RemediationForAnnotation = "controlplane.cluster.x-k8s.io/remediation-for"
+
+// DefaultMinHealthyPeriodSeconds is minHealthyPeriodSeconds when spec.remediation names none: an
+// hour, as with Cluster API's own control plane.
+const DefaultMinHealthyPeriodSeconds = int32(60 * 60)
+
 // ChalkosControlPlaneSpec is the chalkos part of a cluster's control plane: the image its
 // Machines install, how many there are, and the documents of the cluster's node pool.
 // +kubebuilder:validation:XValidation:rule="self.?rollout.?strategy.?rollingUpdate.?maxSurge.orValue(1) == 1 || self.?replicas.orValue(1) >= 3",message="rollout.strategy.rollingUpdate.maxSurge 0 needs at least 3 replicas: with fewer, removing a control plane first loses etcd's quorum"
@@ -77,6 +92,11 @@ type ChalkosControlPlaneSpec struct {
 	// was created before rollout.after.
 	// +optional
 	Rollout ChalkosControlPlaneRolloutSpec `json:"rollout,omitempty,omitzero"`
+
+	// Remediation says how the control planes' Machines that a MachineHealthCheck marks unhealthy
+	// are replaced.
+	// +optional
+	Remediation ChalkosControlPlaneRemediationSpec `json:"remediation,omitempty,omitzero"`
 
 	// Files are the cluster-wide chalkos config documents every node of the cluster gets (such as
 	// Flannel, Addon and Registry documents), together with the control planes' own Node fields.
@@ -186,6 +206,31 @@ type ChalkosControlPlaneRollingUpdate struct {
 	MaxSurge *int32 `json:"maxSurge,omitempty"`
 }
 
+// ChalkosControlPlaneRemediationSpec limits how often the control plane replaces the Machines a
+// MachineHealthCheck marks unhealthy, as Cluster API's own control plane does.
+// +kubebuilder:validation:MinProperties=1
+type ChalkosControlPlaneRemediationSpec struct {
+	// MaxRetry is how many times a remediation is retried: a retry is the remediation of a Machine
+	// that replaced a remediated one and turned unhealthy within minHealthyPeriodSeconds of that
+	// remediation. Once reached, the Machine is not remediated until it turns unhealthy after
+	// minHealthyPeriodSeconds. Unset, retries are not limited.
+	// +optional
+	MaxRetry *int32 `json:"maxRetry,omitempty"`
+
+	// RetryPeriodSeconds is how long after a remediation a retry waits. Unset, a retry happens at
+	// once.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	RetryPeriodSeconds *int32 `json:"retryPeriodSeconds,omitempty"`
+
+	// MinHealthyPeriodSeconds is how long after a remediation a Machine that turns unhealthy counts
+	// as a retry of it; after that it starts a new sequence, whose retries count from zero. Unset,
+	// it is DefaultMinHealthyPeriodSeconds, an hour.
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	MinHealthyPeriodSeconds *int32 `json:"minHealthyPeriodSeconds,omitempty"`
+}
+
 // ChalkosControlPlaneStatus is how far the cluster's control plane got.
 type ChalkosControlPlaneStatus struct {
 	// Selector is the label selector, in string format, that the scale subresource and tools
@@ -262,9 +307,14 @@ type ChalkosControlPlaneStatus struct {
 	// +optional
 	ObservedFiles string `json:"observedFiles,omitempty"`
 
+	// LastRemediation is the last remediation of a Machine: the one in progress, or the latest a
+	// replacement records.
+	// +optional
+	LastRemediation LastRemediationStatus `json:"lastRemediation,omitempty,omitzero"`
+
 	// Conditions are the ChalkosControlPlane's current observations. Known condition types are
-	// Available, Initialized, MachinesReady, ScalingUp, ScalingDown, RollingOut, Deleting and
-	// Paused.
+	// Available, Initialized, MachinesReady, ScalingUp, ScalingDown, RollingOut, Remediating,
+	// EtcdClusterHealthy, ControlPlaneComponentsHealthy, Deleting and Paused.
 	// +optional
 	// +listType=map
 	// +listMapKey=type
@@ -285,6 +335,24 @@ type ChalkosControlPlaneInitialization struct {
 	// cluster's add-ons and the control plane can accept requests.
 	// +optional
 	ControlPlaneInitialized *bool `json:"controlPlaneInitialized,omitempty"`
+}
+
+// LastRemediationStatus is a remediation of a control-plane Machine.
+type LastRemediationStatus struct {
+	// Machine is the remediated Machine's name.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	Machine string `json:"machine,omitempty"`
+
+	// Time is when the remediation started.
+	// +required
+	Time metav1.Time `json:"time,omitempty,omitzero"`
+
+	// RetryCount is how many retries the remediation's sequence counts.
+	// +required
+	// +kubebuilder:validation:Minimum=0
+	RetryCount *int32 `json:"retryCount,omitempty"`
 }
 
 // +kubebuilder:object:root=true

@@ -196,6 +196,36 @@ spec:
                                 type: object
                             type: object
                         type: object
+                      remediation:
+                        description: |-
+                          Remediation says how the control planes' Machines that a MachineHealthCheck marks unhealthy
+                          are replaced, as ChalkosControlPlaneSpec's does.
+                        minProperties: 1
+                        properties:
+                          maxRetry:
+                            description: |-
+                              MaxRetry is how many times a remediation is retried: a retry is the remediation of a Machine
+                              that replaced a remediated one and turned unhealthy within minHealthyPeriodSeconds of that
+                              remediation. Once reached, the Machine is not remediated until it turns unhealthy after
+                              minHealthyPeriodSeconds. Unset, retries are not limited.
+                            format: int32
+                            type: integer
+                          minHealthyPeriodSeconds:
+                            description: |-
+                              MinHealthyPeriodSeconds is how long after a remediation a Machine that turns unhealthy counts
+                              as a retry of it; after that it starts a new sequence, whose retries count from zero. Unset,
+                              it is DefaultMinHealthyPeriodSeconds, an hour.
+                            format: int32
+                            minimum: 0
+                            type: integer
+                          retryPeriodSeconds:
+                            description: |-
+                              RetryPeriodSeconds is how long after a remediation a retry waits. Unset, a retry happens at
+                              once.
+                            format: int32
+                            minimum: 0
+                            type: integer
+                        type: object
                       rollout:
                         description: |-
                           Rollout says when the control planes' Machines are replaced and how, as
