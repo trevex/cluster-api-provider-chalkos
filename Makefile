@@ -115,9 +115,10 @@ e2e: ## Create and delete the lab's workload cluster on a running KubeVirt lab.
 	go test -tags e2e -timeout 90m -count=1 -v ./test/e2e/
 
 # e2e-ha scales the lab's control plane 1 → 3, checks that a fixed field's change is refused,
-# scales the workers to zero, rolls the control plane with maxSurge 1 and 0, and scales it back to
-# 1 on the lab's workload cluster, which it creates and deletes. It needs about 12 GiB for its VMs
-# at the peak; the nightly run runs it, pull requests do not.
+# scales the workers to zero, remediates a control plane whose VM stops, rolls the control plane
+# with maxSurge 1 and 0, and scales it back to 1 on the lab's workload cluster, which it creates
+# and deletes. It needs about 12 GiB for its VMs at the peak; the nightly run runs it, pull
+# requests do not.
 .PHONY: e2e-ha
 e2e-ha: ## Scale and roll the lab's control plane on a running KubeVirt lab.
-	go test -tags e2e_ha -run '^TestHA$$' -timeout 180m -count=1 -v ./test/e2e/
+	go test -tags e2e_ha -run '^TestHA$$' -timeout 210m -count=1 -v ./test/e2e/

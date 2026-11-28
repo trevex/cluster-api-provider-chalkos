@@ -58,8 +58,8 @@ What does not work yet:
 
 The end-to-end test covers one control plane and one worker on KubeVirt through
 [CAPK](https://github.com/kubernetes-sigs/cluster-api-provider-kubevirt), with the workers scaled
-to two and back to one; `make e2e-ha` scales the control plane to three, rolls it twice and
-scales it back to one, as
+to two and back to one; `make e2e-ha` scales the control plane to three, remediates a control
+plane whose VM stops, rolls it twice and scales it back to one, as
 [End-to-end test](#end-to-end-test) describes. Other infrastructure providers, ClusterClass
 topologies and worker rollouts are untested. An infrastructure provider must report each
 Machine's `providerID` and an `InternalIP` address that the managers can reach: the providers
@@ -733,20 +733,29 @@ just -f lab/justfile destroy
 A run that stops early still deletes the cluster, after it logged the cluster's state on failure.
 `E2E_KEEP=1 make e2e` keeps the cluster of such a run to look at.
 
-`make e2e-ha` tests control-plane scaling and rolls on the same lab. It creates the cluster `lab`,
-scales the ChalkosControlPlane to three replicas and waits until all four nodes are Ready and etcd
-lists three healthy voting members. It changes the Cluster document's domain and checks that the
-control plane refuses the change with `FixedFieldChanged` against the released image's schema and
-creates no Machine, then reverts it. It scales the workers to zero and sets `spec.rollout.after`
-twice, first with `maxSurge: 1` and then with `maxSurge: 0`. Each roll must replace the three
-control planes oldest first, with never more than four Machines, or three with `maxSurge: 0`, and
-at least two healthy etcd voters. It then scales the control plane back to one and checks that the
-provider removes the oldest control plane first and then the next one. For each removed control
-plane, the test checks that its Node is gone and that a remaining control plane lists it among the
-revoked nodes. Last, it checks that etcd has one member and that the remaining Node carries
-`node-role.kubernetes.io/control-plane`. At its peak, while a roll surges, the test runs four
-control planes of 3 GiB, about 12 GiB for the VMs and 14 GiB with the lab, so pull requests do not
-run it; the nightly run does.
+`make e2e-ha` tests control-plane scaling, remediation and rolls on the same lab. It creates the
+cluster `lab`, scales the ChalkosControlPlane to three replicas and waits until all four nodes are
+Ready and etcd lists three healthy voting members. It changes the Cluster document's domain and
+checks that the control plane refuses the change with `FixedFieldChanged` against the released
+image's schema and creates no Machine, then reverts it.
+
+It scales the workers to zero, applies a MachineHealthCheck that watches `EtcdMemberHealthy`, and
+stops the VM of the oldest control plane by setting its `runStrategy` to `Halted`. It then waits
+until `EtcdMemberHealthy` turns `False` on that Machine and the control plane deletes it. etcd
+must lose the Machine's member, which only a peer can remove while the node is down. Its Node must
+be gone and revoked, and a replacement must join that records the remediation, carries the
+readiness gates and reports all five health conditions `True`. The test deletes the
+MachineHealthCheck before the rolls.
+
+It then sets `spec.rollout.after` twice, first with `maxSurge: 1` and then with `maxSurge: 0`.
+Each roll must replace the three control planes oldest first, with never more than four Machines,
+or three with `maxSurge: 0`, and at least two healthy etcd voters. It then scales the control
+plane back to one and checks that the provider removes the oldest control plane first and then the
+next one. For each removed control plane, the test checks that its Node is gone and that a
+remaining control plane lists it among the revoked nodes. Last, it checks that etcd has one member
+and that the remaining Node carries `node-role.kubernetes.io/control-plane`. At its peak, while a
+roll surges, the test runs four control planes of 3 GiB, about 12 GiB for the VMs and 14 GiB with
+the lab, so pull requests do not run it; the nightly run does.
 
 CI runs `make e2e` for a pull request with the label `e2e`, and `make e2e` and `make e2e-ha`
 every night on `main`, each on a runner of its own. A failed run uploads the test's output, the
