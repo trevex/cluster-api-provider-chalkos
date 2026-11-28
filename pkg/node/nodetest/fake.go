@@ -97,6 +97,9 @@ type Node struct {
 	Leaves int
 	// Removed are the members removed through the node, in order, as the calls named them.
 	Removed []string
+	// HandOffTo are the leadership targets that the leaves of the node and the removals through it
+	// named, in order, refused ones included.
+	HandOffTo []string
 	// Revoked are the nodes revoked through the node, in order.
 	Revoked []string
 	// Prunes counts the PruneRevoked calls the node answered.
@@ -149,6 +152,7 @@ func (f *Fake) Node(addr string) (n Node, ok bool) {
 	n.Installs = slices.Clone(p.Installs)
 	n.Members = cloneMembers(p.Members)
 	n.Removed = slices.Clone(p.Removed)
+	n.HandOffTo = slices.Clone(p.HandOffTo)
 	n.Revoked = slices.Clone(p.Revoked)
 	return n, true
 }
@@ -258,7 +262,7 @@ func (f *Fake) KubernetesStatus(_ context.Context, addr string, _ clustersecrets
 }
 
 // EtcdLeave records a leave of the machine at addr installed as name and answers it.
-func (f *Fake) EtcdLeave(_ context.Context, addr string, _ clustersecrets.Secrets, name string) error {
+func (f *Fake) EtcdLeave(_ context.Context, addr string, _ clustersecrets.Secrets, name, leader string) error {
 	f.mu.Lock()
 	n, err := f.installed(addr, name)
 	if err != nil {
@@ -266,6 +270,7 @@ func (f *Fake) EtcdLeave(_ context.Context, addr string, _ clustersecrets.Secret
 		return err
 	}
 	n.Leaves++
+	n.HandOffTo = append(n.HandOffTo, leader)
 	hook := n.EtcdLeave
 	if hook == nil {
 		defer f.mu.Unlock()
@@ -285,7 +290,7 @@ func (f *Fake) EtcdLeave(_ context.Context, addr string, _ clustersecrets.Secret
 
 // EtcdRemoveMember removes member through the machine at addr installed as name and records it;
 // a refused removal is not recorded.
-func (f *Fake) EtcdRemoveMember(_ context.Context, addr string, _ clustersecrets.Secrets, name, member string) error {
+func (f *Fake) EtcdRemoveMember(_ context.Context, addr string, _ clustersecrets.Secrets, name, member, leader string) error {
 	if member == "" {
 		return node.ErrNoMember
 	}
@@ -295,6 +300,7 @@ func (f *Fake) EtcdRemoveMember(_ context.Context, addr string, _ clustersecrets
 		f.mu.Unlock()
 		return err
 	}
+	n.HandOffTo = append(n.HandOffTo, leader)
 	hook := n.EtcdRemoveMember
 	if hook == nil {
 		defer f.mu.Unlock()

@@ -272,7 +272,7 @@ func (r *ChalkosControlPlaneReconciler) leaveEtcd(ctx context.Context, s *scope,
 	err := errNoAddress
 	if addr != "" {
 		callCtx, cancel := context.WithTimeout(ctx, machineutil.HookCallTimeout)
-		err = r.Node.EtcdLeave(callCtx, addr, sec, m.Name)
+		err = r.Node.EtcdLeave(callCtx, addr, sec, m.Name, "")
 		cancel()
 	}
 	var why string
@@ -356,7 +356,7 @@ func (r *ChalkosControlPlaneReconciler) unhealthyMember(ctx context.Context, m *
 func (r *ChalkosControlPlaneReconciler) removeMember(ctx context.Context, addr string, sec clustersecrets.Secrets, via string, m *clusterv1.Machine) error {
 	callCtx, cancel := context.WithTimeout(ctx, machineutil.HookCallTimeout)
 	defer cancel()
-	err := r.Node.EtcdRemoveMember(callCtx, addr, sec, via, m.Name)
+	err := r.Node.EtcdRemoveMember(callCtx, addr, sec, via, m.Name, "")
 	if connect.CodeOf(err) != connect.CodeNotFound {
 		return err
 	}
@@ -373,7 +373,7 @@ func (r *ChalkosControlPlaneReconciler) removeMember(ctx context.Context, addr s
 			return fmt.Errorf("etcd lists a learner without a name, %x, and the Machine has no address to tell whether it is its own", mem.GetId())
 		}
 		if slices.ContainsFunc(mem.GetPeerUrls(), func(u string) bool { return slices.Contains(peerURLs, u) }) {
-			err := r.Node.EtcdRemoveMember(callCtx, addr, sec, via, fmt.Sprintf("%x", mem.GetId()))
+			err := r.Node.EtcdRemoveMember(callCtx, addr, sec, via, fmt.Sprintf("%x", mem.GetId()), "")
 			if connect.CodeOf(err) == connect.CodeNotFound {
 				return nil
 			}

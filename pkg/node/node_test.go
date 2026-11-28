@@ -169,8 +169,8 @@ func TestRemovalCallsToAnUnreachableNode(t *testing.T) {
 	defer cancel()
 	c := node.New()
 	for call, err := range map[string]error{
-		"EtcdLeave":        c.EtcdLeave(ctx, "127.0.0.1:1", s, "cp1"),
-		"EtcdRemoveMember": c.EtcdRemoveMember(ctx, "127.0.0.1:1", s, "cp1", "cp2"),
+		"EtcdLeave":        c.EtcdLeave(ctx, "127.0.0.1:1", s, "cp1", ""),
+		"EtcdRemoveMember": c.EtcdRemoveMember(ctx, "127.0.0.1:1", s, "cp1", "cp2", ""),
 	} {
 		if !node.Unreachable(err) || !node.TryNextControlPlane(err) {
 			t.Errorf("%s at a closed port = %v, want it unreachable", call, err)
@@ -187,7 +187,7 @@ func TestRemovalCallsCheckTheName(t *testing.T) {
 	n := serveInstalled(t, s, "cp-1")
 	c := node.New()
 	ctx := context.Background()
-	if err := c.EtcdLeave(ctx, n.Addr, s, "cp-2"); !errors.Is(err, sdk.ErrOtherNode) || !node.Unreachable(err) {
+	if err := c.EtcdLeave(ctx, n.Addr, s, "cp-2", ""); !errors.Is(err, sdk.ErrOtherNode) || !node.Unreachable(err) {
 		t.Errorf("EtcdLeave as cp-2 = %v, want ErrOtherNode", err)
 	}
 	if _, err := c.EtcdMembers(ctx, n.Addr, s, "cp-2"); !errors.Is(err, sdk.ErrOtherNode) {
@@ -252,7 +252,7 @@ func TestMaintenanceAtAMachineOfAnotherCluster(t *testing.T) {
 func TestRemoveNoMember(t *testing.T) {
 	var s clustersecrets.Secrets
 	for name, c := range map[string]node.Client{"node": node.New(), "fake": nodetest.New()} {
-		if err := c.EtcdRemoveMember(t.Context(), "127.0.0.1:1", s, "cp1", ""); !errors.Is(err, node.ErrNoMember) {
+		if err := c.EtcdRemoveMember(t.Context(), "127.0.0.1:1", s, "cp1", "", ""); !errors.Is(err, node.ErrNoMember) {
 			t.Errorf("%s: EtcdRemoveMember of no member = %v, want ErrNoMember", name, err)
 		}
 	}
