@@ -129,7 +129,7 @@ func (r *ChalkosControlPlaneReconciler) reconcileRemediation(ctx context.Context
 	if err := r.clearRemediated(ctx, s); err != nil {
 		return ctrl.Result{}, err
 	}
-	clearStaleRemediation(ctx, s)
+	r.clearStaleRemediation(ctx, s)
 	candidates := toRemediate(s)
 	if len(candidates) == 0 {
 		return ctrl.Result{}, nil
@@ -165,7 +165,6 @@ func (r *ChalkosControlPlaneReconciler) reconcileRemediation(ctx context.Context
 	}
 	s.removing = fmt.Sprintf("the unhealthy Machine %s is deleted to be replaced", m.Name)
 	s.stepped = true
-	s.markDeleting(m.Name)
 	// The Machine's deletion reconciles again.
 	return ctrl.Result{}, nil
 }
@@ -180,8 +179,13 @@ func (r *ChalkosControlPlaneReconciler) reconcileRemediation(ctx context.Context
 // have no etcd to join, stepProblem with m leaving, which waits for a Machine's join or deletion
 // or for etcd's members unless the removal loses etcd's quorum, no other Machine with healthy
 // control-plane components, and a removal that loses etcd's quorum, the last two
-// CannotBeRemediated, as Cluster API's own control plane checks them. Before the initialization
-// none of the last applies: a first Machine that never bootstrapped holds no data.
+// CannotBeRemediated. They follow Cluster API's own control plane with three differences: etcd's
+// members are read live through the other Machines rather than from the last health check, a
+// learner defers the remediation through stepProblem rather than counting as an unhealthy member,
+// and losesQuorum also refuses while the voters as they are have no healthy quorum. None of the
+// last applies to the only Machine of a control plane that is not initialized: a first Machine
+// that never bootstrapped holds no data. A control plane of more Machines passes them although it
+// is not initialized, since its Machines may hold etcd's data.
 func (r *ChalkosControlPlaneReconciler) remediationGate(ctx context.Context, s *scope, sec clustersecrets.Secrets, m *clusterv1.Machine) (data remediationData, reason, message string, res ctrl.Result, err error) {
 	const deferred, cannot = controlplanev1.MachineRemediationDeferredReason, controlplanev1.MachineCannotBeRemediatedReason
 	if v, ok := s.cp.Annotations[controlplanev1.RemediationInProgressAnnotation]; ok {
@@ -207,7 +211,7 @@ func (r *ChalkosControlPlaneReconciler) remediationGate(ctx context.Context, s *
 		// The hold stays in s.held, so that the later steps make no Machine either.
 		return data, deferred, "No Machine is remediated while no replacement can be created: " + s.held, res, nil
 	}
-	if !s.initialized() {
+	if !s.initialized() && len(s.machines) < 2 {
 		return data, "", "", ctrl.Result{}, nil
 	}
 	if len(s.machines) < 2 {
@@ -289,9 +293,11 @@ func otherComponentsHealthy(s *scope, m *clusterv1.Machine) bool {
 }
 
 // losesQuorum tells whether removing the Machine m's etcd member leaves etcd's voters, as
-// listMembers reads them through the other Machines, with fewer healthy members than their
-// quorum, or cannot commit since the voters as they are have no healthy quorum. Members that
-// cannot be listed tell nothing.
+// listMembers reads them live through the other Machines, with fewer healthy members than their
+// quorum, or cannot commit since the voters as they are have no healthy quorum. Cluster API's own
+// control plane checks only the quorum after the removal, with the members its last health check
+// read. Learners are no voters here: stepProblem defers a remediation while etcd has one. Members
+// that cannot be listed tell nothing.
 func (r *ChalkosControlPlaneReconciler) losesQuorum(ctx context.Context, s *scope, sec clustersecrets.Secrets, m *clusterv1.Machine) bool {
 	members, why := r.listMembers(ctx, s, sec, m.Name)
 	if why != "" {
@@ -364,9 +370,9 @@ func (r *ChalkosControlPlaneReconciler) clearRemediated(ctx context.Context, s *
 // clearStaleRemediation drops RemediationInProgressAnnotation once no replacement is due: the
 // control plane has as many Machines not being deleted as spec.replicas asks for, or one was
 // created after the remediation started, its replacement, whose creation did not drop the record,
-// as after a crash. A record that cannot be read is dropped too. The ChalkosControlPlane's patch
-// at the end of the reconcile writes the change.
-func clearStaleRemediation(ctx context.Context, s *scope) {
+// as after a crash. A record that cannot be read is dropped too, with a Warning event. The
+// ChalkosControlPlane's patch at the end of the reconcile writes the change.
+func (r *ChalkosControlPlaneReconciler) clearStaleRemediation(ctx context.Context, s *scope) {
 	v, ok := s.cp.Annotations[controlplanev1.RemediationInProgressAnnotation]
 	if !ok {
 		return
@@ -374,6 +380,8 @@ func clearStaleRemediation(ctx context.Context, s *scope) {
 	stale := len(s.machines) >= int(ptr.Deref(s.cp.Spec.Replicas, 1))
 	if d, err := remediationDataOf(v); err != nil {
 		stale = true
+		machineutil.Event(r.Recorder, s.cp, nil, corev1.EventTypeWarning, "RemediationRecordDropped", "ClearRemediation",
+			"Dropped the record of a remediation in progress that cannot be read: %s", machineutil.Truncate(err.Error()))
 	} else if slices.ContainsFunc(s.machines, func(m clusterv1.Machine) bool { return m.CreationTimestamp.After(d.Timestamp.Time) }) {
 		stale = true
 	}
@@ -381,21 +389,6 @@ func clearStaleRemediation(ctx context.Context, s *scope) {
 		delete(s.cp.Annotations, controlplanev1.RemediationInProgressAnnotation)
 		ctrl.LoggerFrom(ctx).Info("Dropped the record of a remediation that needs no replacement any more", "record", v)
 	}
-}
-
-// markDeleting moves the Machine name, which this reconcile deleted, from s.machines to
-// s.deleting, so that the steps after it see it go.
-func (s *scope) markDeleting(name string) {
-	i := slices.IndexFunc(s.machines, func(m clusterv1.Machine) bool { return m.Name == name })
-	if i < 0 {
-		return
-	}
-	m := s.machines[i]
-	if m.DeletionTimestamp.IsZero() {
-		m.DeletionTimestamp = ptr.To(metav1.Now())
-	}
-	s.machines = slices.Delete(s.machines, i, i+1)
-	s.deleting = append(s.deleting, m)
 }
 
 // setRemediating sets the Remediating condition, as Cluster API's own control plane does: true

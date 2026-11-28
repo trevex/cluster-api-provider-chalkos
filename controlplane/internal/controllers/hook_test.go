@@ -746,10 +746,10 @@ func TestWaitingHookIgnoresVaryingDialErrors(t *testing.T) {
 }
 
 // A control plane that leaves names the Machine Cluster API's own control plane would hand etcd's
-// leadership to: among the other joined Machines, one whose etcd member is healthy, then one a
-// MachineHealthCheck finds healthy, then one that is up to date, then the newest. Without another
-// joined Machine it names none. A peer that removes the member of a Machine that cannot be reached
-// names the same one.
+// leadership to: among the other Machines with a nodeRef, one whose etcd member is healthy, then
+// one a MachineHealthCheck finds healthy, then one that is up to date, then the newest. Without
+// another Machine with a nodeRef it names none, even when their nodes answer as joined. A peer that
+// removes the member of a Machine that cannot be reached names the same one.
 func TestLeaveNamesTheLeadershipTarget(t *testing.T) {
 	for name, tc := range map[string]struct {
 		setup func(e *env, ms []clusterv1.Machine, addrs map[string]string)
@@ -769,9 +769,9 @@ func TestLeaveNamesTheLeadershipTarget(t *testing.T) {
 		"an up-to-date Machine before a newer one that is not": {func(e *env, ms []clusterv1.Machine, _ map[string]string) {
 			e.stamp(ms[2].Name, "another-hash")
 		}, 1, 0},
-		"no other joined Machine": {func(e *env, ms []clusterv1.Machine, addrs map[string]string) {
+		"no other Machine with a nodeRef": {func(e *env, ms []clusterv1.Machine, _ map[string]string) {
 			for _, m := range ms[1:] {
-				e.fake.Update(addrs[m.Name], func(n *nodetest.Node) { n.StatusErr = nodetest.Unreachable(addrs[m.Name]) })
+				e.setNodeRef(m.Name, false)
 			}
 		}, -1, 0},
 		"a removal through a peer": {func(e *env, ms []clusterv1.Machine, addrs map[string]string) {

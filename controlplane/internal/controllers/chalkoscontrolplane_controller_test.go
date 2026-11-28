@@ -229,6 +229,11 @@ func (e *env) provision(m clusterv1.Machine, addr string, phase kubernetesv1.Pha
 		e.t.Fatal(err)
 	}
 	m.Status.Addresses = clusterv1.MachineAddresses{{Type: clusterv1.MachineInternalIP, Address: addr}}
+	// A bootstrapped node registered with the cluster, so Cluster API's Machine controller set the
+	// nodeRef.
+	if phase == kubernetesv1.Phase_PHASE_BOOTSTRAPPED {
+		m.Status.NodeRef = clusterv1.MachineNodeReference{Name: m.Name}
+	}
 	if err := testClient.Status().Update(e.t.Context(), &m); err != nil {
 		e.t.Fatal(err)
 	}
@@ -242,6 +247,20 @@ func (e *env) provision(m clusterv1.Machine, addr string, phase kubernetesv1.Pha
 		e.t.Fatal(err)
 	}
 	e.fake.Set(addr, nodetest.Node{Name: m.Name, Status: nodeStatusOf(phase, false)})
+}
+
+// setNodeRef gives the Machine name the nodeRef of its node, as Cluster API's Machine controller
+// sets it once the node registered, or, without set, takes it away.
+func (e *env) setNodeRef(name string, set bool) {
+	e.t.Helper()
+	m := e.machine(name)
+	m.Status.NodeRef = clusterv1.MachineNodeReference{}
+	if set {
+		m.Status.NodeRef.Name = name
+	}
+	if err := testClient.Status().Update(e.t.Context(), m); err != nil {
+		e.t.Fatal(err)
+	}
 }
 
 // setStatus sets the Kubernetes status of the machine at addr.
@@ -299,6 +318,7 @@ func (e *env) initialize(addr string) clusterv1.Machine {
 	if !ptr.Deref(e.cp().Status.Initialization.ControlPlaneInitialized, false) {
 		e.t.Fatal("the control plane is not initialized")
 	}
+	e.setNodeRef(m.Name, true)
 	return m
 }
 

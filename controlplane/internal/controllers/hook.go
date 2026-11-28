@@ -169,7 +169,7 @@ func (r *ChalkosControlPlaneReconciler) reconcileHook(ctx context.Context, s *sc
 		}
 	}
 	if len(peers) > 0 {
-		leader := r.leadershipTarget(passCtx, s, m, sec)
+		leader := leadershipTarget(s, m)
 		if !r.leaveEtcd(passCtx, s, m, peers, sec, leader) || !r.revokeControlPlane(passCtx, s, m, peers, sec) {
 			return ctrl.Result{RequeueAfter: machineutil.HookRetry}, false, nil
 		}
@@ -269,20 +269,15 @@ func (r *ChalkosControlPlaneReconciler) everReached(ctx context.Context, m *clus
 
 // leadershipTarget is the control plane to hand etcd's leadership to when the Machine m leaves
 // while its member leads, as Cluster API's own control plane picks it: among the other Machines
-// not being deleted that joined the cluster, one whose EtcdMemberHealthy is True first, then one a
+// not being deleted that have a nodeRef, one whose EtcdMemberHealthy is True first, then one a
 // MachineHealthCheck finds healthy, then one that is up to date, then the newest. It reads the
-// conditions as the last reconcile set them. A node's status is read once per reconcile, so the
-// statuses it reads are those reconcileHealth reads after it. Empty when no other Machine joined;
-// chalkd then takes the first healthy voter by name, as it does when the one named is no healthy
-// voter.
-func (r *ChalkosControlPlaneReconciler) leadershipTarget(ctx context.Context, s *scope, m *clusterv1.Machine, sec clustersecrets.Secrets) string {
+// Machines as the last reconcile and Cluster API's Machine controller wrote them, and asks no
+// node. Empty when no other Machine has a nodeRef; chalkd then takes the first healthy voter by
+// name, as it does when the one named is no healthy voter.
+func leadershipTarget(s *scope, m *clusterv1.Machine) string {
 	var candidates []*clusterv1.Machine
 	for i := range s.machines {
-		c := &s.machines[i]
-		if c.Name == m.Name {
-			continue
-		}
-		if ok, err := r.joined(ctx, s, c, sec); err == nil && ok {
+		if c := &s.machines[i]; c.Name != m.Name && c.Status.NodeRef.IsDefined() {
 			candidates = append(candidates, c)
 		}
 	}

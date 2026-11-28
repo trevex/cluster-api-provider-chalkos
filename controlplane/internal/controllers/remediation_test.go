@@ -17,6 +17,8 @@ limitations under the License.
 package controllers
 
 import (
+	"context"
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -26,6 +28,7 @@ import (
 	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/cluster-api/util/conditions"
@@ -208,6 +211,11 @@ func TestRemediationGates(t *testing.T) {
 		"a Machine that joins": {3, func(e *env, ms []clusterv1.Machine, addrs map[string]string) {
 			e.setStatus(addrs[ms[2].Name], kubernetesv1.Phase_PHASE_JOINING, false)
 		}, controlplanev1.MachineRemediationDeferredReason, "to join", true},
+		"a learner": {3, func(e *env, ms []clusterv1.Machine, addrs map[string]string) {
+			for _, m := range ms {
+				e.fake.Update(addrs[m.Name], func(n *nodetest.Node) { n.Members[2].Learner = true })
+			}
+		}, controlplanev1.MachineRemediationDeferredReason, "learner", true},
 		"no other healthy components": {3, func(e *env, ms []clusterv1.Machine, addrs map[string]string) {
 			for _, m := range ms[1:] {
 				pods := currentPods()
@@ -238,6 +246,110 @@ func TestRemediationGates(t *testing.T) {
 	}
 }
 
+// A control plane of more than one Machine that is not initialized passes the gates of an
+// initialized one, since its Machines may hold etcd's data. Here no other Machine has healthy
+// control-plane components: the health conditions wait for the initialization.
+func TestRemediationOfManyMachinesBeforeInitialization(t *testing.T) {
+	e := newEnv(t, 3, true)
+	ms, addrs := e.rollingControlPlane(3)
+	// The bootstrapped node has not applied the add-ons, so the control plane stays uninitialized.
+	cp := e.cp()
+	e.setStatus(addrs[cp.Status.BootstrappedMachine], kubernetesv1.Phase_PHASE_BOOTSTRAPPED, false)
+	cp.Status.Initialization.ControlPlaneInitialized = nil
+	if err := testClient.Status().Update(t.Context(), cp); err != nil {
+		t.Fatal(err)
+	}
+	e.markUnhealthy(ms[0].Name, true)
+	e.mustReconcile()
+	if ptr.Deref(e.cp().Status.Initialization.ControlPlaneInitialized, false) {
+		t.Fatal("the control plane is initialized")
+	}
+	if got := e.deleted(); len(got) != 0 {
+		t.Fatalf("deleted %v", got)
+	}
+	e.wantOwnerRemediated(ms[0].Name, controlplanev1.MachineCannotBeRemediatedReason, "control plane whose")
+}
+
+// The record of a remediation is on the server before the Machine is deleted, so a crash in between
+// keeps it; a Machine whose deletion fails keeps the record and says so in OwnerRemediated.
+func TestRemediationDeleteFails(t *testing.T) {
+	e := newEnv(t, 3, true)
+	ms, _ := e.rollingControlPlane(3)
+	e.markUnhealthy(ms[1].Name, true)
+	base, err := client.NewWithWatch(testConfig, client.Options{Scheme: testScheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// recorded tells whether the server held the record when the Machine was deleted.
+	recorded := false
+	e.r.Client = interceptor.NewClient(base, interceptor.Funcs{
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if _, ok := obj.(*clusterv1.Machine); ok {
+				_, recorded = e.inProgress()
+				return errors.New("injected")
+			}
+			return c.Delete(ctx, obj, opts...)
+		},
+	})
+	if _, err := e.reconcile(); err == nil || !strings.Contains(err.Error(), "injected") {
+		t.Fatalf("reconcile: %v, want the injected error", err)
+	}
+	if !recorded {
+		t.Error("the Machine was deleted before the record was written")
+	}
+	if d, ok := e.inProgress(); !ok || d.Machine != ms[1].Name {
+		t.Errorf("in progress %+v, %v; want %s", d, ok, ms[1].Name)
+	}
+	e.wantOwnerRemediated(ms[1].Name, controlplanev1.MachineRemediationInternalErrorReason, "controller logs")
+}
+
+// OwnerRemediated is written as the only condition the control plane owns: a HealthCheckSucceeded
+// that a MachineHealthCheck changed after the Machines were listed stays.
+func TestOwnerRemediatedKeepsHealthCheckSucceeded(t *testing.T) {
+	e := newEnv(t, 1, true)
+	ms, _ := e.rollingControlPlane(1)
+	e.markUnhealthy(ms[0].Name, true)
+	base, err := client.NewWithWatch(testConfig, client.Options{Scheme: testScheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const changed = "Changed meanwhile"
+	done := false
+	// Before the OwnerRemediated write, the MachineHealthCheck changes HealthCheckSucceeded on the
+	// server, so the reconciler's copy is stale.
+	meanwhile := func(obj client.Object) {
+		m, ok := obj.(*clusterv1.Machine)
+		if done || !ok || !conditions.IsFalse(m, clusterv1.MachineOwnerRemediatedCondition) ||
+			conditions.GetReason(m, clusterv1.MachineOwnerRemediatedCondition) != controlplanev1.MachineCannotBeRemediatedReason {
+			return
+		}
+		done = true
+		server := e.machine(m.Name)
+		c := conditions.Get(server, clusterv1.MachineHealthCheckSucceededCondition)
+		c.Message = changed
+		conditions.Set(server, *c)
+		if err := testClient.Status().Update(t.Context(), server); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.r.Client = interceptor.NewClient(base, interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, p client.Patch, opts ...client.SubResourcePatchOption) error {
+			meanwhile(obj)
+			return c.SubResource(sub).Patch(ctx, obj, p, opts...)
+		},
+		SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			meanwhile(obj)
+			return c.SubResource(sub).Update(ctx, obj, opts...)
+		},
+	})
+	e.mustReconcile()
+	if !done {
+		t.Fatal("no OwnerRemediated write")
+	}
+	e.wantOwnerRemediated(ms[0].Name, controlplanev1.MachineCannotBeRemediatedReason, "three replicas")
+	e.wantMachineCondition(ms[0].Name, clusterv1.MachineHealthCheckSucceededCondition, metav1.ConditionFalse, clusterv1.MachineHealthCheckUnhealthyNodeReason, changed)
+}
+
 // A Machine healthy again loses OwnerRemediated; Remediating names an unhealthy Machine that is
 // not left to the control plane.
 func TestHealthyAgainLosesOwnerRemediated(t *testing.T) {
@@ -258,19 +370,35 @@ func TestHealthyAgainLosesOwnerRemediated(t *testing.T) {
 	wantConditionReason(t, e.cp(), controlplanev1.RemediatingCondition, metav1.ConditionFalse, controlplanev1.NotRemediatingReason, "not to be remediated")
 }
 
-// A stale record of a remediation in progress is cleared: the control plane has its replicas.
+// A stale record of a remediation in progress is cleared: the control plane has its replicas, even
+// though no Machine was created after the record; a record that cannot be read goes with a Warning
+// event.
 func TestStaleRemediationRecordIsCleared(t *testing.T) {
-	for name, value := range map[string]string{
-		"replicas reached": remediationData{Machine: "c1-cp-gone", Timestamp: metav1.NewTime(time.Now())}.String(),
-		"unreadable":       "{",
+	for name, tc := range map[string]struct {
+		value   func(e *env) string
+		warning bool
+	}{
+		"replicas reached": {func(e *env) string {
+			return remediationData{Machine: "c1-cp-gone", Timestamp: metav1.NewTime(e.clock.Now().Add(time.Hour))}.String()
+		}, false},
+		"unreadable": {func(*env) string { return "{" }, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			e := newEnv(t, 3, true)
+			rec := events.NewFakeRecorder(50)
+			e.r.Recorder = rec
 			e.rollingControlPlane(3)
-			e.annotate(controlplanev1.RemediationInProgressAnnotation, value)
+			drain(rec)
+			e.annotate(controlplanev1.RemediationInProgressAnnotation, tc.value(e))
 			e.mustReconcile()
 			if _, ok := e.cp().Annotations[controlplanev1.RemediationInProgressAnnotation]; ok {
 				t.Error("the stale record stays")
+			}
+			warned := slices.ContainsFunc(drain(rec), func(ev string) bool {
+				return strings.HasPrefix(ev, "Warning RemediationRecordDropped")
+			})
+			if warned != tc.warning {
+				t.Errorf("a Warning event %v, want %v", warned, tc.warning)
 			}
 		})
 	}
@@ -453,6 +581,9 @@ func TestRemediationRetryPeriod(t *testing.T) {
 func TestReplacementRecordsTheRemediation(t *testing.T) {
 	e := newEnv(t, 3, true)
 	ms, addrs := e.rollingControlPlane(3)
+	// The test clock started before the Machines were created; the remediation starts after, as
+	// with a real clock, or the Machines would count as its replacement.
+	e.clock.SetTime(time.Now())
 	e.markUnhealthy(ms[1].Name, true)
 	e.mustReconcile()
 	record := e.cp().Annotations[controlplanev1.RemediationInProgressAnnotation]
