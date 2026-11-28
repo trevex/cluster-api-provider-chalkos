@@ -322,9 +322,13 @@ const (
 	// EtcdClusterNotHealthyReason documents an etcd that is not; the message lists what.
 	EtcdClusterNotHealthyReason = "NotHealthy"
 
-	// EtcdClusterHealthUnknownReason documents an etcd whose members are unknown, as before the
-	// control plane is initialized or while no control plane lists them.
+	// EtcdClusterHealthUnknownReason documents an etcd whose members are unknown, as while no
+	// control plane lists them.
 	EtcdClusterHealthUnknownReason = "HealthUnknown"
+
+	// EtcdClusterInspectionFailedReason documents an etcd that cannot be inspected yet: the Cluster
+	// has no controlPlaneEndpoint or the control plane is not initialized.
+	EtcdClusterInspectionFailedReason = clusterv1.InspectionFailedReason
 )
 
 // ControlPlaneComponentsHealthyCondition aggregates the Machines' APIServerPodHealthy,
@@ -344,4 +348,8 @@ const (
 	// ControlPlaneComponentsHealthUnknownReason documents components whose health is unknown, as
 	// on a Machine whose node does not answer.
 	ControlPlaneComponentsHealthUnknownReason = "HealthUnknown"
+
+	// ControlPlaneComponentsInspectionFailedReason documents components that cannot be inspected
+	// yet: the Cluster has no controlPlaneEndpoint or the control plane is not initialized.
+	ControlPlaneComponentsInspectionFailedReason = clusterv1.InspectionFailedReason
 )

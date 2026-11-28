@@ -131,6 +131,13 @@ func (r *ChalkosControlPlaneReconciler) syncMachines(ctx context.Context, s *sco
 	annotations := templateAnnotations(s.cp)
 	for i := range s.machines {
 		m := &s.machines[i]
+		// The gates change the spec, and so the generation, that the conditions set below and the
+		// health conditions observe: the Machine is patched first and read back from the answer.
+		if base := m.DeepCopy(); addReadinessGates(m) {
+			if err := r.Client.Patch(ctx, m, client.MergeFrom(base)); err != nil {
+				return fmt.Errorf("add the readiness gates of the Machine %s: %w", m.Name, err)
+			}
+		}
 		h, err := patch.NewHelper(m, r.Client)
 		if err != nil {
 			return err

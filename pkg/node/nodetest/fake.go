@@ -62,6 +62,11 @@ type Node struct {
 	// StatusErr, when set, fails KubernetesStatus alone, as for a node that does not answer for
 	// its status while its etcd member still does.
 	StatusErr error
+	// KubernetesStatus, when set, runs first in each KubernetesStatus of the node, with the call's
+	// context; its error fails the call, which answers as without it otherwise. The Fake calls it
+	// without holding its lock, so it may block until the context is done, as for a node that
+	// never answers.
+	KubernetesStatus func(ctx context.Context) error
 	// EtcdLeave, when set, answers an EtcdLeave of the node in place of the Fake's model of etcd.
 	// The Fake calls it without holding its lock.
 	EtcdLeave func() error
@@ -98,7 +103,7 @@ type Node struct {
 	// Removed are the members removed through the node, in order, as the calls named them.
 	Removed []string
 	// HandOffTo are the leadership targets that the leaves of the node and the removals through it
-	// named, in order, refused ones included.
+	// named, in order, refused ones included; a removal without a member is not recorded.
 	HandOffTo []string
 	// Revoked are the nodes revoked through the node, in order.
 	Revoked []string
@@ -244,12 +249,25 @@ func (f *Fake) Bootstrap(_ context.Context, addr string, _ clustersecrets.Secret
 	return nil
 }
 
-// KubernetesStatus returns the Status of the machine at addr installed as name.
-func (f *Fake) KubernetesStatus(_ context.Context, addr string, _ clustersecrets.Secrets, name string) (*kubernetesv1.StatusResponse, error) {
+// KubernetesStatus returns the Status of the machine at addr installed as name, once its
+// KubernetesStatus hook let the call through.
+func (f *Fake) KubernetesStatus(ctx context.Context, addr string, _ clustersecrets.Secrets, name string) (*kubernetesv1.StatusResponse, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	n, err := f.installed(addr, name)
 	if err != nil {
+		f.mu.Unlock()
+		return nil, err
+	}
+	hook := n.KubernetesStatus
+	f.mu.Unlock()
+	if hook != nil {
+		if err := hook(ctx); err != nil {
+			return nil, err
+		}
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if n, err = f.installed(addr, name); err != nil {
 		return nil, err
 	}
 	if n.StatusErr != nil {
@@ -288,8 +306,9 @@ func (f *Fake) EtcdLeave(_ context.Context, addr string, _ clustersecrets.Secret
 	return hook()
 }
 
-// EtcdRemoveMember removes member through the machine at addr installed as name and records it;
-// a refused removal is not recorded in Removed; HandOffTo records its leader either way.
+// EtcdRemoveMember removes member through the machine at addr installed as name and records it.
+// A call without a member fails with node.ErrNoMember first and records nothing; otherwise
+// HandOffTo records its leader either way, and a refused removal is not recorded in Removed.
 func (f *Fake) EtcdRemoveMember(_ context.Context, addr string, _ clustersecrets.Secrets, name, member, leader string) error {
 	if member == "" {
 		return node.ErrNoMember

@@ -20,6 +20,7 @@ limitations under the License.
 package controllers
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -91,6 +92,8 @@ type ChalkosControlPlaneReconciler struct {
 	Node node.Client
 	// BootstrapTimeout bounds one bootstrap call; zero is DefaultBootstrapTimeout.
 	BootstrapTimeout time.Duration
+	// healthTimeout, when set, replaces the const healthTimeout, for tests.
+	healthTimeout time.Duration
 	// MaxConcurrentReconciles is how many ChalkosControlPlanes are reconciled at once; zero is one.
 	MaxConcurrentReconciles int
 	// WatchFilterValue, when set, limits the controller to objects whose
@@ -578,12 +581,30 @@ func (r *ChalkosControlPlaneReconciler) nodeStatus(ctx context.Context, s *scope
 	if ns, ok := s.statuses[m.Name]; ok {
 		return ns.status, ns.err
 	}
-	st, err := r.Node.KubernetesStatus(ctx, machineutil.InternalIP(m), sec, m.Name)
+	st, err := r.readStatus(ctx, m, sec)
 	if s.statuses == nil {
 		s.statuses = map[string]nodeStatus{}
 	}
 	s.statuses[m.Name] = nodeStatus{status: st, err: err}
 	return st, err
+}
+
+// readStatus reads the Kubernetes status of the Machine's node within r.readTimeout, and logs a
+// failure. It writes nothing to the scope, so that several may run at once.
+func (r *ChalkosControlPlaneReconciler) readStatus(ctx context.Context, m *clusterv1.Machine, sec clustersecrets.Secrets) (*kubernetesv1.StatusResponse, error) {
+	callCtx, cancel := context.WithTimeout(ctx, r.readTimeout())
+	defer cancel()
+	st, err := r.Node.KubernetesStatus(callCtx, machineutil.InternalIP(m), sec, m.Name)
+	if err != nil {
+		ctrl.LoggerFrom(ctx).Info("Reading the node's status failed", "machine", m.Name, "error", err.Error())
+	}
+	return st, err
+}
+
+// readTimeout bounds one read of a node's status, and one listing of etcd's members through a
+// node: healthTimeout, unless a test sets another.
+func (r *ChalkosControlPlaneReconciler) readTimeout() time.Duration {
+	return cmp.Or(r.healthTimeout, healthTimeout)
 }
 
 // installed tells whether the Machine's ChalkosConfig reports the machine installed and the

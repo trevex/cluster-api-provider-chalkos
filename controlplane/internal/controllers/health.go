@@ -24,6 +24,7 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sync/errgroup"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -47,6 +48,11 @@ import (
 // nothing else reconciles it, so that a MachineHealthCheck watching their health conditions sees
 // a change within it.
 const healthInterval = time.Minute
+
+// healthTimeout bounds one read of a node's status, and one listing of etcd's members through a
+// node, so that a node that does not answer delays a pass by as much at most and reads as
+// unreachable.
+const healthTimeout = 15 * time.Second
 
 // The messages of the health conditions while they cannot be read yet, as Cluster API's own
 // control plane gives them.
@@ -98,17 +104,20 @@ func (r *ChalkosControlPlaneReconciler) reconcileHealth(ctx context.Context, s *
 		setAggregatesUnknown(s, waitingForInitialization)
 		return ctrl.Result{}, nil
 	}
-	members, why := r.listMembers(ctx, s, sec, "")
-	for _, ms := range [][]clusterv1.Machine{s.machines, s.deleting} {
-		for i := range ms {
-			m := &ms[i]
-			want, err := r.machineHealth(ctx, s, sec, m, members, why)
-			if err != nil {
-				return ctrl.Result{}, err
-			}
-			if err := r.setMachineConditions(ctx, m, want); err != nil {
-				return ctrl.Result{}, err
-			}
+	members, why, installed, err := r.readHealth(ctx, s, sec)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	for i := range s.machines {
+		m := &s.machines[i]
+		ns := s.statuses[m.Name]
+		if err := r.setMachineConditions(ctx, m, machineHealth(m, installed[m.Name], ns.status, ns.err, members, why)); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	for i := range s.deleting {
+		if err := r.setMachineConditions(ctx, &s.deleting[i], machineHealth(&s.deleting[i], false, nil, nil, nil, "")); err != nil {
+			return ctrl.Result{}, err
 		}
 	}
 	conditions.Set(s.cp, etcdClusterCondition(s, members, why))
@@ -136,15 +145,60 @@ func waitingHealth() []metav1.Condition {
 // ControlPlaneComponentsHealthy to Unknown with the message, while they cannot be read.
 func setAggregatesUnknown(s *scope, message string) {
 	conditions.Set(s.cp, metav1.Condition{Type: controlplanev1.EtcdClusterHealthyCondition, Status: metav1.ConditionUnknown,
-		Reason: controlplanev1.EtcdClusterHealthUnknownReason, Message: message})
+		Reason: controlplanev1.EtcdClusterInspectionFailedReason, Message: message})
 	conditions.Set(s.cp, metav1.Condition{Type: controlplanev1.ControlPlaneComponentsHealthyCondition, Status: metav1.ConditionUnknown,
-		Reason: controlplanev1.ControlPlaneComponentsHealthUnknownReason, Message: message})
+		Reason: controlplanev1.ControlPlaneComponentsInspectionFailedReason, Message: message})
 }
 
-// machineHealth is the Machine m's health conditions, in the order of healthConditions. A Machine
-// being deleted reports its deletion and asks no node.
-func (r *ChalkosControlPlaneReconciler) machineHealth(ctx context.Context, s *scope, sec clustersecrets.Secrets, m *clusterv1.Machine,
-	members []*kubernetesv1.EtcdMember, why string) ([]metav1.Condition, error) {
+// readHealth reads what the health conditions of the control plane's Machines that are not being
+// deleted come from, in parallel: etcd's members, as listMembers reads them, whether each Machine
+// is installed, and the status of each installed Machine's node, which it adds to s.statuses. Each
+// read of a node is bounded by r.readTimeout, so that a node that does not answer delays the pass
+// by as much at most and reads as unreachable.
+func (r *ChalkosControlPlaneReconciler) readHealth(ctx context.Context, s *scope, sec clustersecrets.Secrets) (
+	members []*kubernetesv1.EtcdMember, why string, installed map[string]bool, err error) {
+	ok := make([]bool, len(s.machines))
+	read := make([]*nodeStatus, len(s.machines))
+	var g errgroup.Group
+	// listMembers alone writes s.memberLists, and each Machine's read writes only its own
+	// elements of ok and read; s.statuses is written once every read is done.
+	g.Go(func() error {
+		members, why = r.listMembers(ctx, s, sec, "")
+		return nil
+	})
+	for i := range s.machines {
+		m := &s.machines[i]
+		_, cached := s.statuses[m.Name]
+		g.Go(func() error {
+			var err error
+			if ok[i], err = r.installed(ctx, m); err != nil || !ok[i] || cached {
+				return err
+			}
+			st, err := r.readStatus(ctx, m, sec)
+			read[i] = &nodeStatus{status: st, err: err}
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, "", nil, err
+	}
+	installed = make(map[string]bool, len(s.machines))
+	for i, m := range s.machines {
+		installed[m.Name] = ok[i]
+		if read[i] != nil {
+			if s.statuses == nil {
+				s.statuses = map[string]nodeStatus{}
+			}
+			s.statuses[m.Name] = *read[i]
+		}
+	}
+	return members, why, installed, nil
+}
+
+// machineHealth is the Machine m's health conditions, in the order of healthConditions, from
+// whether it is installed, its node's status st or the error err that reading it failed with,
+// and etcd's members. A Machine being deleted reports its deletion.
+func machineHealth(m *clusterv1.Machine, installed bool, st *kubernetesv1.StatusResponse, err error, members []*kubernetesv1.EtcdMember, why string) []metav1.Condition {
 	if !m.DeletionTimestamp.IsZero() {
 		conds := make([]metav1.Condition, 0, len(healthConditions))
 		for _, typ := range healthConditions {
@@ -154,18 +208,9 @@ func (r *ChalkosControlPlaneReconciler) machineHealth(ctx context.Context, s *sc
 			}
 			conds = append(conds, metav1.Condition{Type: typ, Status: metav1.ConditionFalse, Reason: reason, Message: "Machine is deleting"})
 		}
-		return conds, nil
+		return conds
 	}
-	installed, err := r.installed(ctx, m)
-	if err != nil {
-		return nil, err
-	}
-	var st *kubernetesv1.StatusResponse
-	var stErr error
-	if installed {
-		st, stErr = r.nodeStatus(ctx, s, m, sec)
-	}
-	return append([]metav1.Condition{etcdMemberCondition(m, installed, members, why)}, podConditions(installed, st, stErr)...), nil
+	return append([]metav1.Condition{etcdMemberCondition(m, installed, members, why)}, podConditions(installed, st, err)...)
 }
 
 // memberOf is the etcd member of the Machine m among members, by its name or, for a member that
@@ -182,7 +227,7 @@ func memberOf(members []*kubernetesv1.EtcdMember, m *clusterv1.Machine) *kuberne
 
 // etcdMemberCondition is the Machine m's EtcdMemberHealthy condition from etcd's members, with
 // the messages of Cluster API's own control plane where it has them; why says, when no control
-// plane listed the members, what they answered.
+// plane listed the members, what they answered, and is the message then.
 //
 // A Machine that is not installed stands for one without a Node, a member's name for the Node's
 // name, which chalkd gives the Machine's, and the member's unhealthy for an etcd alarm: chalkd
@@ -193,7 +238,7 @@ func etcdMemberCondition(m *clusterv1.Machine, installed bool, members []*kubern
 	case !installed:
 		c.Status, c.Reason, c.Message = metav1.ConditionUnknown, controlplanev1.MachineEtcdMemberInspectionFailedReason, "Waiting for the Machine to be installed"
 	case why != "":
-		c.Status, c.Reason, c.Message = metav1.ConditionUnknown, controlplanev1.MachineEtcdMemberInspectionFailedReason, "Failed to get etcd members: "+why
+		c.Status, c.Reason, c.Message = metav1.ConditionUnknown, controlplanev1.MachineEtcdMemberInspectionFailedReason, strings.ToUpper(why[:1])+why[1:]
 	case mem == nil:
 		c.Message = fmt.Sprintf("Etcd doesn't have an etcd member for Node %s", m.Name)
 	case mem.GetLearner():
@@ -215,9 +260,10 @@ func etcdMemberCondition(m *clusterv1.Machine, installed bool, members []*kubern
 // for an unreachable Node, a node that has not bootstrapped or joined the cluster for a Node whose
 // pods are still provisioning, and its Node's Ready condition, as chalkd reads it, for the Node's.
 // chalkd reports each static pod with the image of its mirror pod, empty while it has none, and
-// with a message when it does not run the image the node's config names or is not Ready; a pod
-// the status does not report, as from an older chalkd or a node that could not read its pods,
-// could not be inspected.
+// with a message when it does not run the image the node's config names or is not Ready. A Ready
+// pod is running, whatever image it runs, as Cluster API's own control plane reports a Ready pod;
+// a pod the status does not report, as from an older chalkd or a node that could not read its
+// pods, could not be inspected.
 func podConditions(installed bool, st *kubernetesv1.StatusResponse, err error) []metav1.Condition {
 	conds := make([]metav1.Condition, 0, len(podConditionTypes))
 	for _, p := range podConditionTypes {
@@ -228,7 +274,7 @@ func podConditions(installed bool, st *kubernetesv1.StatusResponse, err error) [
 		case err != nil:
 			c.Message = "The Machine's node does not answer for its status: " + node.ConditionError(err)
 		case st.GetPhase() != kubernetesv1.Phase_PHASE_BOOTSTRAPPED:
-			c.Status, c.Reason, c.Message = metav1.ConditionFalse, controlplanev1.MachinePodProvisioningReason, "Waiting for the Machine to join the cluster"
+			c.Status, c.Reason, c.Message = metav1.ConditionFalse, controlplanev1.MachinePodProvisioningReason, phaseMessage(st.GetPhase())
 		case st.GetNodeReady() == string(corev1.ConditionUnknown):
 			c.Message = "Node Ready condition is Unknown, Pod data might be stale"
 		case len(st.GetControlPlaneStaticPods()) == 0:
@@ -237,16 +283,32 @@ func podConditions(installed bool, st *kubernetesv1.StatusResponse, err error) [
 			c.Message = "The Machine's node does not report " + p.component
 		case pod.GetImage() == "":
 			c.Status, c.Reason, c.Message = metav1.ConditionFalse, controlplanev1.MachinePodDoesNotExistReason, cmp.Or(pod.GetMessage(), "Pod does not exist")
-		case pod.GetMessage() != "":
-			c.Status, c.Reason, c.Message = metav1.ConditionFalse, controlplanev1.MachinePodProvisioningReason, pod.GetMessage()
 		case !pod.GetReady():
-			c.Status, c.Reason, c.Message = metav1.ConditionFalse, controlplanev1.MachinePodProvisioningReason, "Waiting for startup or readiness probes"
+			c.Status, c.Reason, c.Message = metav1.ConditionFalse, controlplanev1.MachinePodProvisioningReason, cmp.Or(pod.GetMessage(), "Waiting for startup or readiness probes")
 		default:
 			c.Status, c.Reason = metav1.ConditionTrue, controlplanev1.MachinePodRunningReason
 		}
 		conds = append(conds, c)
 	}
 	return conds
+}
+
+// phaseMessage is the message of the pod conditions of a Machine whose node is in the phase,
+// which is not PHASE_BOOTSTRAPPED.
+func phaseMessage(phase kubernetesv1.Phase) string {
+	switch phase {
+	case kubernetesv1.Phase_PHASE_PREPARING, kubernetesv1.Phase_PHASE_WAITING, kubernetesv1.Phase_PHASE_JOINING:
+		return "Waiting for the Machine to join the cluster"
+	case kubernetesv1.Phase_PHASE_ETCD_DATA_MISSING:
+		return "The Machine's node lost its etcd data; its control plane does not start until etcd is restored or the node is reinstalled"
+	case kubernetesv1.Phase_PHASE_LEFT:
+		return "The Machine's node left etcd; it joins the cluster again only once reinstalled"
+	case kubernetesv1.Phase_PHASE_PREPARATION_FAILED:
+		return "The preparation of the Machine's node's Kubernetes files failed"
+	case kubernetesv1.Phase_PHASE_NO_CLUSTER:
+		return "The Machine's node's config gives no Kubernetes cluster for its image"
+	}
+	return fmt.Sprintf("The Machine's node is in phase %s", strings.TrimPrefix(phase.String(), "PHASE_"))
 }
 
 // setMachineConditions sets want on the Machine m and writes them when one changed, or was set
@@ -276,11 +338,13 @@ func (r *ChalkosControlPlaneReconciler) setMachineConditions(ctx context.Context
 }
 
 // addReadinessGates adds to the Machine the gates of controlplanev1.MachineReadinessGates it
-// lacks, keeping its others, and tells whether it added any.
+// lacks and whose conditions it carries already, keeping its others, and tells whether it added
+// any. A Machine made before the control plane set these conditions gets each gate once the
+// condition is set, so that its Ready does not turn False for a condition not yet reported.
 func addReadinessGates(m *clusterv1.Machine) bool {
 	added := false
 	for _, g := range controlplanev1.MachineReadinessGates {
-		if !slices.ContainsFunc(m.Spec.ReadinessGates, func(h clusterv1.MachineReadinessGate) bool { return h.ConditionType == g.ConditionType }) {
+		if conditions.Has(m, g.ConditionType) && !slices.ContainsFunc(m.Spec.ReadinessGates, func(h clusterv1.MachineReadinessGate) bool { return h.ConditionType == g.ConditionType }) {
 			m.Spec.ReadinessGates = append(m.Spec.ReadinessGates, g)
 			added = true
 		}

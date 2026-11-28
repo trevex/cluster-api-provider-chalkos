@@ -221,3 +221,26 @@ func TestFakeLastVoterDoesNotLeave(t *testing.T) {
 		t.Errorf("left %v, members %v after a refused leave", n.Left, n.Members)
 	}
 }
+
+// A KubernetesStatus hook sees the call's context, may block until it is done, and fails the call
+// with its error.
+func TestFakeStatusHook(t *testing.T) {
+	var s clustersecrets.Secrets
+	f := New()
+	f.Set("10.0.0.1", Node{Name: "cp-1", Status: &kubernetesv1.StatusResponse{Phase: kubernetesv1.Phase_PHASE_BOOTSTRAPPED}})
+	f.Update("10.0.0.1", func(n *Node) {
+		n.KubernetesStatus = func(ctx context.Context) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := f.KubernetesStatus(ctx, "10.0.0.1", s, "cp-1"); !errors.Is(err, context.Canceled) {
+		t.Errorf("KubernetesStatus of a node that never answers = %v, want the context's error", err)
+	}
+	f.Update("10.0.0.1", func(n *Node) { n.KubernetesStatus = func(context.Context) error { return nil } })
+	if st, err := f.KubernetesStatus(t.Context(), "10.0.0.1", s, "cp-1"); err != nil || st.GetPhase() != kubernetesv1.Phase_PHASE_BOOTSTRAPPED {
+		t.Errorf("KubernetesStatus through a hook that lets it through = %v, %v", st, err)
+	}
+}
