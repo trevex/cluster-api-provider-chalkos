@@ -236,8 +236,8 @@ type scope struct {
 	// rollWaiting is what the roll's next step waits for, for the RollingOut condition; empty
 	// when nothing.
 	rollWaiting string
-	// stepped is set once this reconcile created or deleted a Machine; no other Machine is
-	// created or deleted until the next.
+	// stepped is set once this reconcile created or deleted a Machine or removed an etcd member;
+	// no other Machine is created or deleted until the next.
 	stepped bool
 	// imageWaiting is why status.observedFiles is not recorded yet, as while the image cannot be
 	// read; empty when nothing.
@@ -356,6 +356,10 @@ func (r *ChalkosControlPlaneReconciler) reconcile(ctx context.Context, s *scope)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	orphan, err := r.removeOrphanMember(ctx, s, sec)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 	res, err := r.initialize(ctx, s, sec)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -374,7 +378,7 @@ func (r *ChalkosControlPlaneReconciler) reconcile(ctx context.Context, s *scope)
 		return ctrl.Result{}, err
 	}
 	res = earliest(earliest(earliest(res, down), roll), earliest(guarded, earliest(r.untilRolloutAfter(s), r.observeFiles(ctx, s))))
-	res = earliest(res, health)
+	res = earliest(earliest(res, health), orphan)
 	if !s.initialized() {
 		return res, nil
 	}

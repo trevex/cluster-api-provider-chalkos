@@ -113,8 +113,12 @@ func (r *ChalkosControlPlaneReconciler) listMachines(ctx context.Context, s *sco
 // deleted, etcd must list only healthy voting members of the Machines: the replacement of a
 // single control plane joins its etcd, while one of several that is down and still a member keeps
 // etcd from growing by a member it may lose quorum with. While a guard holds, no Machine is
-// created.
+// created. No Machine is created in a reconcile that took another step.
 func (r *ChalkosControlPlaneReconciler) scaleUp(ctx context.Context, s *scope, sec clustersecrets.Secrets) (ctrl.Result, error) {
+	if s.stepped {
+		// The step taken in this reconcile reconciles again.
+		return ctrl.Result{}, nil
+	}
 	want := int(ptr.Deref(s.cp.Spec.Replicas, 1))
 	if len(s.machines) >= want {
 		return ctrl.Result{}, nil
