@@ -122,4 +122,4 @@ e2e: ## Create and delete the lab's workload cluster on a running KubeVirt lab.
 # nightly run runs it, pull requests do not.
 .PHONY: e2e-ha
 e2e-ha: ## Scale and roll the lab's control plane on a running KubeVirt lab.
-	go test -tags e2e_ha -run '^TestHA$$' -timeout 240m -count=1 -v ./test/e2e/
+	go test -tags e2e_ha -run '^TestHA$$' -timeout 210m -count=1 -v ./test/e2e/
