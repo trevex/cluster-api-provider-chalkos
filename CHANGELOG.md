@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/trevex/cluster-api-provider-chalkos/compare/v0.4.0...v0.5.0) (2026-11-29)
+
+
+### Features
+
+* **controlplane:** rotate the cluster's CAs and keys from spec.rotations and before they expire ([#18](https://github.com/trevex/cluster-api-provider-chalkos/issues/18)) ([1569879](https://github.com/trevex/cluster-api-provider-chalkos/commit/156987934516dbbb030554cfe0aa7a5e66e550c2))
+
 ## [0.4.0](https://github.com/trevex/cluster-api-provider-chalkos/compare/v0.3.1...v0.4.0) (2026-11-29)
 
 
