@@ -698,15 +698,27 @@ finish. Use the policy only where nothing outside the cluster holds the CAs, or 
 `chalkctl rotate` can still rotate a cluster the providers manage, for when the control plane
 cannot. Two writers of the secrets would undo each other's steps, so stop the providers first:
 
-1. Pause the Cluster with `spec.paused: true`. This stops both providers and Cluster API's own
-   controllers, so no Machine is created or installed from the secrets that chalkctl changes.
-2. Export the secrets:
+1. Pause the Cluster with `spec.paused: true`. Both providers and Cluster API's own controllers
+   then start no new reconcile, but a reconcile that already runs, such as an install or a
+   rotation step, goes on to its end.
+2. Wait until the ChalkosControlPlane and every ChalkosConfig of the Cluster report the condition
+   `Paused` as `True`. Reconciles of one object run one at a time, and the reconcile that sets
+   `Paused` comes after the last one, so no install or rotation step runs from then on. The wait
+   lasts at most as long as an install can take, 30 minutes by default, or a rotation step:
+
+   ```sh
+   kubectl wait chalkoscontrolplane/<control-plane> -n <namespace> --for=condition=Paused --timeout=35m
+   kubectl wait chalkosconfig -n <namespace> -l cluster.x-k8s.io/cluster-name=<cluster> \
+     --for=condition=Paused --timeout=35m
+   ```
+
+3. Export the secrets:
    `kubectl get secret <cluster>-chalkos-secrets -o jsonpath='{.data.secrets\.json}' | base64 -d > secrets.json`.
-3. Run `chalkctl rotate` with `--secrets=secrets.json` to the end of the rotation, or to where it
+4. Run `chalkctl rotate` with `--secrets=secrets.json` to the end of the rotation, or to where it
    should stop.
-4. Write the file back without touching the Secret's labels and annotations:
+5. Write the file back without touching the Secret's labels and annotations:
    `kubectl patch secret <cluster>-chalkos-secrets --type merge -p "{\"data\":{\"secrets.json\":\"$(base64 -w0 secrets.json)\"}}"`.
-5. Unpause the Cluster.
+6. Unpause the Cluster.
 
 A rotation that the control plane began and chalkctl finished is recorded as finished. A rotation
 that chalkctl began and left running is reported under `Rotating` as one the control plane did not
