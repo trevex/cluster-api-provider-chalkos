@@ -35,6 +35,7 @@ import (
 	"github.com/trevex/chalkos/pkg/clustersecrets"
 	chalkoslayers "github.com/trevex/chalkos/pkg/layers"
 	"github.com/trevex/chalkos/pkg/ociimage"
+	"github.com/trevex/chalkos/pkg/pki"
 	"github.com/trevex/chalkos/pkg/sdk"
 	"github.com/trevex/chalkos/pkg/sdk/layers"
 	sdkkubernetes "github.com/trevex/chalkos/pkg/sdk/layers/kubernetes"
@@ -89,6 +90,13 @@ type Client interface {
 	// PruneRevoked has the control plane name at addr drop the revoked nodes nothing lets back in,
 	// and returns the dropped names with the list's length and capacity after.
 	PruneRevoked(ctx context.Context, addr string, s clustersecrets.Secrets, name string) (*kubernetesv1.PruneRevokedResponse, error)
+	// NodeCertificateExpiry is when the node certificate of the node name at addr expires, as the
+	// node's Status reports it; zero when the node does not report it. A node whose certificate
+	// expired fails, as it does not verify.
+	NodeCertificateExpiry(ctx context.Context, addr string, s clustersecrets.Secrets, name string) (time.Time, error)
+	// DeliverNodeCertificate hands the node name at addr the node certificate cert, its chain and
+	// key, which the node serves from then on, and returns the node's warnings.
+	DeliverNodeCertificate(ctx context.Context, addr string, s clustersecrets.Secrets, name string, cert pki.CertKey) ([]string, error)
 }
 
 // Maintenance is a machine in maintenance mode, pinned to the certificate it presented.
@@ -210,6 +218,37 @@ func (remote) PruneRevoked(ctx context.Context, addr string, s clustersecrets.Se
 	}
 	defer conn.Close()
 	return sdkkubernetes.PruneRevoked(ctx, conn)
+}
+
+func (remote) NodeCertificateExpiry(ctx context.Context, addr string, s clustersecrets.Secrets, name string) (time.Time, error) {
+	conn, _, err := dialInstalled(ctx, addr, s, name)
+	if err != nil {
+		return time.Time{}, err
+	}
+	defer conn.Close()
+	st, err := conn.Status(ctx, &nodev1.StatusRequest{})
+	if err != nil {
+		return time.Time{}, err
+	}
+	for _, c := range st.GetCertificates() {
+		if c.GetName() == client.NameNode && c.GetNotAfter() != nil {
+			return c.GetNotAfter().AsTime(), nil
+		}
+	}
+	return time.Time{}, nil
+}
+
+func (remote) DeliverNodeCertificate(ctx context.Context, addr string, s clustersecrets.Secrets, name string, cert pki.CertKey) ([]string, error) {
+	conn, _, err := dialInstalled(ctx, addr, s, name)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+	resp, err := conn.ApplyConfig(ctx, &nodev1.ApplyConfigRequest{NodeCertificate: []byte(cert.Certificate), NodeKey: []byte(cert.Key)})
+	if err != nil {
+		return nil, err
+	}
+	return resp.GetWarnings(), nil
 }
 
 // Unreachable tells whether err says the node could not be reached as itself: it did not answer
