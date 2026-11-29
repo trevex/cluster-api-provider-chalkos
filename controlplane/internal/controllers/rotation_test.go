@@ -18,6 +18,7 @@ package controllers
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"strings"
 	"testing"
@@ -27,6 +28,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/clientcmd"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
@@ -38,6 +40,7 @@ import (
 	"github.com/trevex/chalkos/pkg/clustersecrets"
 	k8s "github.com/trevex/chalkos/pkg/kubernetes"
 	kpki "github.com/trevex/chalkos/pkg/kubernetes/pki"
+	"github.com/trevex/chalkos/pkg/pki"
 	"github.com/trevex/chalkos/pkg/sdk"
 	"github.com/trevex/chalkos/pkg/sdk/layers/kubernetes/kuberotationtest"
 	"github.com/trevex/chalkos/pkg/sdk/rotation"
@@ -678,5 +681,86 @@ func TestStepError(t *testing.T) {
 	}
 	if got := stepError(sdk.Named("w1", errors.New("the share is refused"))); got != "w1: the share is refused" {
 		t.Errorf("stepError = %q, want the error naming w1 once", got)
+	}
+}
+
+// kubeconfigOf is the CA bundle the cluster's kubeconfig Secret trusts and its client certificate.
+func (e *env) kubeconfigOf() (string, *x509.Certificate) {
+	e.t.Helper()
+	var s corev1.Secret
+	if err := testClient.Get(e.t.Context(), client.ObjectKey{Namespace: e.ns, Name: clusterName + "-kubeconfig"}, &s); err != nil {
+		e.t.Fatal(err)
+	}
+	cfg, err := clientcmd.Load(s.Data["value"])
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	c := cfg.Clusters[clusterName]
+	if c == nil {
+		e.t.Fatalf("the kubeconfig has no cluster %s", clusterName)
+	}
+	return string(c.CertificateAuthorityData), clientCert(e.t, &s)
+}
+
+// wantKubeconfigOf fails the test unless the kubeconfig trusts the Kubernetes CAs of s, in their
+// order, and its client certificate is of the CA s issues kubeconfigs from.
+func (e *env) wantKubeconfigOf(s clustersecrets.Secrets, when string) {
+	e.t.Helper()
+	bundle, cert := e.kubeconfigOf()
+	if bundle != s.Kubernetes.CABundle() {
+		e.t.Errorf("%s: the kubeconfig trusts %d CAs, not the Kubernetes CAs of the secrets in their order", when, strings.Count(bundle, "BEGIN CERTIFICATE"))
+	}
+	ca, err := pki.ParseCertificate([]byte(s.KubeconfigCA().Certificate))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if err := cert.CheckSignatureFrom(ca); err != nil {
+		e.t.Errorf("%s: the kubeconfig's certificate is not of the CA the secrets issue kubeconfigs from: %v", when, err)
+	}
+}
+
+// Each phase change of a rotation of the Kubernetes CAs re-issues the kubeconfig Secret in the
+// pass that saved it: it trusts the CAs the API server trusts and presents, and its certificate is
+// of the CA the secrets issue kubeconfigs from.
+func TestKubeconfigFollowsTheKubernetesCAs(t *testing.T) {
+	e := newEnv(t, 1, true)
+	e.rotating(1)
+	old := e.secrets()
+	e.wantKubeconfigOf(old, "before the rotation")
+	_, oldCert := e.kubeconfigOf()
+	paused := caRotation
+	paused.Proceed = controlplanev1.ProceedAccept
+	e.setRotations(paused)
+	e.mustReconcile()
+	begun := e.secrets()
+	if begun.Rotation == nil {
+		t.Fatal("the rotation did not begin")
+	}
+	e.wantKubeconfigOf(begun, "after the begin")
+	if bundle, _ := e.kubeconfigOf(); strings.Count(bundle, "BEGIN CERTIFICATE") != 2 {
+		t.Errorf("after the begin the kubeconfig trusts %d CAs, want the old and the new", strings.Count(bundle, "BEGIN CERTIFICATE"))
+	}
+
+	e.rotateUntil("pause", rotatingReason(controlplanev1.RotationWaitingForProceedReason))
+	applied := e.secrets()
+	e.wantKubeconfigOf(applied, "at the pause")
+	if _, cert := e.kubeconfigOf(); cert.Equal(oldCert) {
+		t.Error("at the pause the kubeconfig's certificate is still the one of before the rotation")
+	}
+
+	// Every pass from here on checks the kubeconfig against the secrets it ends with.
+	e.setRotations(caRotation)
+	for range 200 {
+		e.mustReconcile()
+		e.wantKubeconfigOf(e.secrets(), "during the rotation")
+		if finished("ca")(e.cp()) {
+			break
+		}
+	}
+	if !finished("ca")(e.cp()) {
+		t.Fatal("the rotation did not finish")
+	}
+	if bundle, _ := e.kubeconfigOf(); strings.Count(bundle, "BEGIN CERTIFICATE") != 1 {
+		t.Errorf("after the finish the kubeconfig trusts %d CAs, want the new alone", strings.Count(bundle, "BEGIN CERTIFICATE"))
 	}
 }
