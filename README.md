@@ -39,6 +39,11 @@ What works:
   Machine owns are removed. A MachineHealthCheck remediates the workers of a MachineDeployment as
   usual: their MachineSet deletes the unhealthy Machine, whose hook revokes its node, and creates
   a new one.
+- Rotating the cluster's CAs and keys, one rotation at a time, as
+  [Rotating CAs and keys](#rotating-cas-and-keys) describes: the OS CA, the node CA, the
+  Kubernetes CAs, the service-account key and the encryption key. Machines are created, replaced
+  and deleted during a rotation, and the kubeconfig Secret follows each of its phases. The CAs'
+  expiry is reported, and an opt-in policy rotates them before they expire.
 - Replacing the only Machine of a one-replica control plane by deleting it: the replacement
   joins etcd before the old Machine leaves it.
 - Deleting a cluster: the control plane waits until the cluster's worker Machines and
@@ -53,13 +58,14 @@ What does not work yet:
   `spec.rollout.after`, to replace them.
 - etcd's alarms, such as `NOSPACE`: chalkd does not report them, so `EtcdMemberHealthy` says
   only whether the member answers.
-- Rotation of the cluster's CAs and keys. The kubeconfig Secret's client certificate is the only
-  credential the providers renew.
+- Stopping a rotation once it began, and rotating chalkd's own leaf certificates, which chalkd
+  renews itself.
 
 The end-to-end test covers one control plane and one worker on KubeVirt through
 [CAPK](https://github.com/kubernetes-sigs/cluster-api-provider-kubevirt), with the workers scaled
-to two and back to one; `make e2e-ha` scales the control plane to three, remediates a control
-plane whose VM stops, rolls it twice and scales it back to one, as
+to two and back to one, and a rotation of the Kubernetes CAs while a worker joins; `make e2e-ha`
+scales the control plane to three, rotates the OS CA with a pause, remediates a control plane whose
+VM stops, rolls it twice and scales it back to one, as
 [End-to-end test](#end-to-end-test) describes. Other infrastructure providers, ClusterClass
 topologies and worker rollouts are untested. An infrastructure provider must report each
 Machine's `providerID` and an `InternalIP` address that the managers can reach: the providers
@@ -76,8 +82,8 @@ The API has four kinds:
 
 | Kind | Provider | What it holds |
 | --- | --- | --- |
-| `ChalkosControlPlane` | control plane | `replicas` (odd, default 1), `version`, `image`, `imagePullSecretRef`, `machineTemplate` with the infrastructure template, `rollout` with `after` and `strategy.rollingUpdate.maxSurge`, `files` with the cluster-wide chalkos documents, and `kubeconfig.ttlSeconds`. |
-| `ChalkosControlPlaneTemplate` | control plane | The same without `replicas`, `version` and the infrastructure reference, for a ClusterClass. |
+| `ChalkosControlPlane` | control plane | `replicas` (odd, default 1), `version`, `image`, `imagePullSecretRef`, `machineTemplate` with the infrastructure template, `rollout` with `after` and `strategy.rollingUpdate.maxSurge`, `files` with the cluster-wide chalkos documents, `kubeconfig.ttlSeconds`, `rotations` (each `id`, `kind` and `proceed`) and `rotationPolicy.rotateBeforeSeconds`. |
+| `ChalkosControlPlaneTemplate` | control plane | The same without `replicas`, `version`, the infrastructure reference and `rotations`, for a ClusterClass. It has `rotationPolicy`; rotations are operations on one cluster, so the template has none. |
 | `ChalkosConfig` | bootstrap | One Machine's `image`, `imagePullSecretRef` and the `files` of its pool, such as a Node's labels and taints. |
 | `ChalkosConfigTemplate` | bootstrap | The ChalkosConfig that a MachineDeployment or MachineSet clones for each Machine. |
 
@@ -109,7 +115,8 @@ A revoked node can no longer renew its certificates or change anything in the cl
 [Kubernetes certificates](https://github.com/trevex/chalkos/blob/main/docs/how-it-works/kubernetes/certificates.md#revoking-a-node-cuts-off-its-writes-and-renewals)
 in the chalkos docs lists what the revocation blocks. A control plane's disk also held the
 cluster's CA keys, which no revocation takes back: when a removed control plane's disk may be
-read by someone else, rotate the cluster's CAs with chalkctl.
+read by someone else, rotate the cluster's CAs and keys, as
+[Rotating CAs and keys](#rotating-cas-and-keys) describes.
 
 Some Machines skip the steps:
 
@@ -529,6 +536,164 @@ left are one healthy voter per Machine and a quorum of etcd's members. It remove
 pass and records the event `EtcdMemberRemoved`. It never removes a member without a name, which
 is a learner that has not started and may belong to a Machine that joins.
 
+## Rotating CAs and keys
+
+A rotation replaces one of the cluster's CAs or keys on every node, one phase at a time while the
+cluster runs. `spec.rotations` lists the rotations to run, each of one kind:
+
+| Kind | What it replaces |
+| --- | --- |
+| `os-ca` | The OS CA, which issues the admin client certificates and the node CA. The node CA is replaced with it. |
+| `node-ca` | The node CA, which issues the certificates chalkd presents on each node. |
+| `kubernetes-ca` | The Kubernetes, front-proxy, etcd and kubelet serving CAs. |
+| `service-account-key` | The key that signs service-account tokens. |
+| `encryption-key` | The key the API server encrypts Secrets in etcd with. |
+
+The control plane runs the rotations one at a time, in list order. Each runs through every
+installed Machine of the Cluster, workers included, in four phases: accept makes every node trust
+the new value besides the old one, switch issues or signs with the new value, refresh issues again
+what the old value issued, and finish removes the old value. The control plane takes one step of a
+rotation per reconcile, and each call to a node gives up after five minutes, so a rotation never
+blocks scaling, rolls or remediation for longer than that. This entry rotates the Kubernetes CAs
+and stops at their first pause:
+
+```yaml
+spec:
+  rotations:
+  - id: kubernetes-ca-2026
+    kind: kubernetes-ca
+    proceed: accept
+```
+
+The cluster's secrets live in the Secret `<cluster>-chalkos-secrets`, as
+[Security model](#security-model) describes; each step of a rotation writes it.
+[Kubernetes certificates](https://github.com/trevex/chalkos/blob/main/docs/how-it-works/kubernetes/certificates.md)
+in the chalkos docs explains what each phase changes on the nodes.
+
+### Pauses and proceed
+
+A rotation pauses where people outside the cluster must act before it goes on, and `proceed`
+decides which pauses it passes:
+
+| Kind | Pauses after | What to do at the pause |
+| --- | --- | --- |
+| `os-ca` | accept | Issue client files with chalkctl; they trust both OS CAs, so they keep working through the switch. |
+| `os-ca` | refresh | Build the images and the installer media again with the new OS CA, and point `spec.image` and the ChalkosConfigTemplates at them. |
+| `kubernetes-ca` | accept | Issue kubeconfigs again, and restart the workloads that read the Kubernetes CAs only when they start, so they trust the new CAs before the servers present certificates of them. |
+| `kubernetes-ca` | refresh | Check that clients reach the API server; the finish removes the old CAs. |
+| `service-account-key` | refresh | Let the workloads pick up tokens of the new key, and recreate the Secrets of type `kubernetes.io/service-account-token` that the pause names, since nothing signs them again. |
+| `encryption-key` | refresh | Nothing is required; the finish removes the old key once etcd holds no object encrypted with it. |
+| `node-ca` | none | The rotation runs to its end. |
+
+`proceed` takes three values: `accept` stops at the first pause, `switch` passes the pause after
+accept and stops after refresh, and `finish` passes every pause. It defaults to `accept` and can
+only be raised; the API refuses an update that lowers it or changes an entry's `kind`, because a
+passed pause stays passed. To go on from a pause, raise the entry's `proceed`.
+
+The `Rotating` condition says what the rotation does or waits for:
+
+| Reason | Status | Message |
+| --- | --- | --- |
+| `Rotating` | `True` | The rotation's phase, or the error of its last step, which runs again 15 seconds later. Also a rotation the control plane did not begin, as below. |
+| `WaitingForProceed` | `True` | The phase the rotation paused after, the `proceed` that goes on, and what to do. |
+| `WaitingForNodes` | `True` | The node that has not confirmed the phase and what it waits for, or else a Machine being deleted, an install that runs, or an installed Machine without an `InternalIP`. |
+| `WaitingForGuard` | `True` | Why the finish waits, and until when. |
+| `NotRotating` | `False` | No rotation runs; for a rotation waiting to begin, what it waits for. |
+| `InternalError` | `Unknown` | The step could not run, as when a Machine's documents could not be built. |
+
+Two kinds wait before their finish whatever `proceed` says. The service-account key's finish
+waits for the cluster's token lifetime after its switch, plus a minute for clock skew: the
+`serviceAccount.maxTokenExpirationSeconds` of the Cluster document in `spec.files`, one hour by
+default. Since chalkos v0.14.0, the API server issues no token that lives longer and runs with
+`--service-account-extend-token-expiration=false`, so every token the old key signed has expired
+by then. An API server of an older release extended the tokens of projected volumes to a year: for
+the first rotation of the service-account key after an upgrade from such a release, wait until the
+pods have renewed those tokens before raising `proceed` to `finish`. The encryption key's finish
+waits until etcd holds no object encrypted with the old key.
+
+### What the control plane records
+
+`status.rotation` is the rotation that runs: its `id`, `kind`, `phase`, whether every node
+`applied` the phase, what it is `waitingFor`, `startedAt`, and its `source`, `spec` or `policy`.
+`status.rotations` lists the last 16 rotations the control plane finished, the newest last, each
+with its `id`, `kind`, `source` and `finishedAt`.
+
+Both mirror a record in the annotation `controlplane.cluster.x-k8s.io/chalkos-rotations` of the
+secrets Secret. The control plane writes the record in the same update of the Secret as a
+rotation's begin and end, so the record and the secrets always agree, and the record moves with
+the Secret under `clusterctl move` and comes back with it from a backup. A rotation whose id the
+record lists as finished never runs again. Finished entries may therefore stay in
+`spec.rotations`, as a GitOps repository keeps them. Ids beginning with `auto-` belong to the
+rotation policy, and the API refuses them in `spec.rotations`. Keep the annotation when editing
+the Secret by hand: without it, the control plane runs the finished rotations of the list again.
+
+### Machines during a rotation
+
+Machines are created, replaced and deleted while a rotation runs. A new Machine installs with the
+trust of the current phase, and the rotation's next step brings its node up to everything the
+rotation established before the phase counts as applied. The bootstrap provider reads the secrets
+Secret again right before an install and starts over when it changed, so no node installs from the
+secrets of before a phase change. A rotation step never shares a reconcile with the creation or
+deletion of a Machine, and it waits while a control-plane Machine is being deleted or an install
+runs.
+
+A Machine whose node does not answer holds the rotation, named under `WaitingForNodes`. A
+MachineHealthCheck may replace it, and the replacement joins the rotation.
+
+Removing an entry from `spec.rotations` does not stop its rotation, since a rotation cannot be
+undone once it began. The rotation goes on to its next pause and waits there, and the `Rotating`
+message says that its entry is gone. Add the entry again to raise `proceed`.
+
+From the switch of an OS CA rotation on, the secrets issue client certificates with the new OS CA,
+so the bootstrap provider refuses images built with the old one, with the reason `ImageRefused`.
+A Machine created then waits until its image is built again with the new OS CA, as at the pause
+after refresh.
+
+### The kubeconfig Secret
+
+The control plane issues the kubeconfig Secret `<cluster>-kubeconfig` again in the reconcile that
+saves each phase of a rotation of the Kubernetes CAs, so it always trusts the CA the API server
+presents. Other kubeconfigs issued during the rotation trust the old CA besides the new one until
+they are issued again; the event `RotationFinished` says so at the end of the rotation.
+
+### Expiring CAs and the rotation policy
+
+`status.certificates` lists when each CA of the cluster's secrets expires: the OS CA, the node CA,
+then the Kubernetes, front-proxy, etcd and kubelet serving CAs. The condition
+`CertificatesExpiring` turns `True` a year before a CA expires, 18 months before for the node CA,
+and its message names each such CA, its date and the rotation that replaces it.
+
+`spec.rotationPolicy.rotateBeforeSeconds`, between a day and three years, starts a rotation of a
+CA that expires within that time, while no rotation runs and no entry of `spec.rotations` waits.
+The rotation's id is `auto-<kind>-<YYYYMMDD>`, the date it began, and it runs with
+`proceed: finish`. When two CAs are due, the one that expires first goes first. Unset, which is
+the default, no rotation starts by itself. A ChalkosControlPlaneTemplate carries
+`rotationPolicy`, so every cluster of a ClusterClass can have the same policy.
+
+A rotation the policy starts skips the pauses in which people issue client files, images and
+kubeconfigs and restart their workloads. Clients that trust only the old CA stop working at its
+finish. Use the policy only where nothing outside the cluster holds the CAs, or watch
+`CertificatesExpiring` and rotate through `spec.rotations` instead.
+
+### Rotating with chalkctl as a break-glass
+
+`chalkctl rotate` can still rotate a cluster the providers manage, for when the control plane
+cannot. Two writers of the secrets would undo each other's steps, so stop the providers first:
+
+1. Pause the Cluster with `spec.paused: true`. This stops both providers and Cluster API's own
+   controllers, so no Machine is created or installed from the secrets that chalkctl changes.
+2. Export the secrets:
+   `kubectl get secret <cluster>-chalkos-secrets -o jsonpath='{.data.secrets\.json}' | base64 -d > secrets.json`.
+3. Run `chalkctl rotate` with `--secrets=secrets.json` to the end of the rotation, or to where it
+   should stop.
+4. Write the file back without touching the Secret's labels and annotations:
+   `kubectl patch secret <cluster>-chalkos-secrets --type merge -p "{\"data\":{\"secrets.json\":\"$(base64 -w0 secrets.json)\"}}"`.
+5. Unpause the Cluster.
+
+A rotation that the control plane began and chalkctl finished is recorded as finished. A rotation
+that chalkctl began and left running is reported under `Rotating` as one the control plane did not
+begin, and the control plane never steps it; pause the Cluster again and finish it with chalkctl.
+
 ## Install
 
 Each release publishes both managers' images to the GitHub Container Registry, as
@@ -678,7 +843,13 @@ the images with the `secrets.pub.json` written beside it.
 
 The kubeconfig Secret `<cluster>-kubeconfig` holds an admin kubeconfig whose client certificate
 the cluster's Kubernetes CA issues. The certificate is valid for `spec.kubeconfig.ttlSeconds`, one
-day by default, and is issued again after two thirds of that time.
+day by default, and is issued again after two thirds of that time and with each phase of a
+rotation of the Kubernetes CAs.
+
+The control-plane manager is the only writer of a cluster's secrets during a rotation, so run one
+active manager per management cluster: with more than one replica, keep leader election on, as the
+released manifests do with `--leader-elect`. Two managers that write one cluster's secrets are not
+supported.
 
 Both managers read and create Secrets, and the control-plane manager also updates them. Their
 ClusterRoles grant this in every namespace. `--namespace` limits the objects a manager reconciles
@@ -732,7 +903,11 @@ then scales the MachineDeployment to two workers and back to one, and checks tha
 carries its hook and that the removed worker's Node is gone and its node revoked: the control
 plane lists it among the revoked nodes in its Kubernetes status, which the test reads from chalkd
 through a NodePort Service on the kind node. This step takes a few minutes more and a third VM,
-of 2 GiB. Last, the test deletes the cluster and waits until its Machines and VMs are gone. It
+of 2 GiB. It then rotates the Kubernetes CAs with `proceed: finish` and scales the workers to two
+as the rotation begins. Once the rotation finished, the secrets must hold the new CAs alone, the
+three nodes must be Ready through the kubeconfig Secret, which trusts the new Kubernetes CA alone,
+and the worker that joined during the rotation must trust it alone too. Last, the test deletes the
+cluster and waits until its Machines and VMs are gone. A run takes about 12 minutes on the lab. It
 skips unless the lab runs.
 The test is for the providers of the checkout, so start the lab with `providers-local`:
 
@@ -745,14 +920,20 @@ just -f lab/justfile destroy
 A run that stops early still deletes the cluster, after it logged the cluster's state on failure.
 `E2E_KEEP=1 make e2e` keeps the cluster of such a run to look at.
 
-`make e2e-ha` tests control-plane scaling, remediation and rolls on the same lab. It creates the
+`make e2e-ha` tests control-plane scaling, a rotation, remediation and rolls on the same lab, in
+about 45 minutes. It creates the
 cluster `lab`, scales the ChalkosControlPlane to three replicas and waits until all four nodes are
 Ready and etcd lists three healthy voting members. It changes the Cluster document's domain and
 checks that the control plane refuses the change with `FixedFieldChanged` against the released
 image's schema and creates no Machine, then reverts it.
 
-It scales the workers to zero, applies a MachineHealthCheck that watches `EtcdMemberHealthy`, and
-stops the VM of the oldest control plane by setting its `runStrategy` to `Halted`. It then waits
+It scales the workers to zero and rotates the OS CA with `proceed: accept`. The rotation must
+pause after its accept phase, with every node trusting both OS CAs and nothing switched yet. The
+test then raises `proceed` to `finish` and waits for the end, after which the secrets hold the new
+OS CA alone, every control plane trusts it alone, etcd lists the three members healthy and the
+control plane is available.
+
+It applies a MachineHealthCheck that watches `EtcdMemberHealthy`, and stops the VM of the oldest control plane by setting its `runStrategy` to `Halted`. It then waits
 until `EtcdMemberHealthy` turns `False` on that Machine and the control plane deletes it. etcd
 must lose the Machine's member, which only a peer can remove while the node is down. Its Node must
 be gone and revoked, and a replacement must join that records the remediation, carries the
