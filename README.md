@@ -188,8 +188,13 @@ control-plane provider calls `PruneRevoked` through a control plane:
 `PruneRevoked` drops the expired entries and those revoked before both the cluster's OS CA and its
 Kubernetes CA were made. A prune that fails is logged and recorded as a Warning event
 `PruneRevokedFailed`; it never holds a hook. When the list stays full, the hook waits with the
-reason `RevokedListFull`. Rotate the cluster's CAs with `chalkctl rotate os-ca` and
-`chalkctl rotate kubernetes-ca` to make room: the next prune drops every node revoked before them.
+reason `RevokedListFull`. Rotating the OS CA and the Kubernetes CAs makes room, since the next
+prune drops every node revoked before them. For a worker, add entries of the kinds `os-ca` and
+`kubernetes-ca` to the ChalkosControlPlane's `spec.rotations`, as
+[Rotating CAs and keys](#rotating-cas-and-keys) describes. A rotation waits while a control-plane
+Machine is being deleted, so for a control plane, remove the hook by hand as below, or rotate with
+chalkctl while the Cluster is paused, as
+[Rotating with chalkctl as a break-glass](#rotating-with-chalkctl-as-a-break-glass) describes.
 
 ### Removing the hook by hand
 
@@ -627,15 +632,20 @@ record lists as finished never runs again. Finished entries may therefore stay i
 rotation policy, and the API refuses them in `spec.rotations`. Keep the annotation when editing
 the Secret by hand: without it, the control plane runs the finished rotations of the list again.
 
+Run `clusterctl move` between rotations, or while a rotation waits at a pause
+(`WaitingForProceed`). The secrets Secret records each saved step, and the control plane of the
+target management cluster goes on from there.
+
 ### Machines during a rotation
 
 Machines are created, replaced and deleted while a rotation runs. A new Machine installs with the
 trust of the current phase, and the rotation's next step brings its node up to everything the
 rotation established before the phase counts as applied. The bootstrap provider reads the secrets
-Secret again right before an install and starts over when it changed, so no node installs from the
-secrets of before a phase change. A rotation step never shares a reconcile with the creation or
-deletion of a Machine, and it waits while a control-plane Machine is being deleted or an install
-runs.
+Secret again right before an install and starts over when it changed, which narrows the window in
+which a node installs from the secrets of before a phase change. A rotation step never shares a
+reconcile with the creation or deletion of a Machine, and it waits while a control-plane Machine is
+being deleted or an install runs. A node that still installed from older secrets is brought up to
+the current phase by the rotation's next step, like any node that joins during a rotation.
 
 A Machine whose node does not answer holds the rotation, named under `WaitingForNodes`. A
 MachineHealthCheck may replace it, and the replacement joins the rotation.

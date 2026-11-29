@@ -360,9 +360,31 @@ func TestRotationPausesAtProceed(t *testing.T) {
 	e.rotateUntil("end of the rotation", finished("ca"))
 }
 
-// No rotation begins while a control-plane Machine is being deleted, while a Machine's install
-// runs, or in a pass that created a Machine; it begins once nothing holds it.
+// No rotation begins before the control plane is initialized, while a control-plane Machine is
+// being deleted, while a Machine's install runs, or in a pass that created a Machine; it begins
+// once nothing holds it.
 func TestRotationGates(t *testing.T) {
+	t.Run("the control plane is not initialized", func(t *testing.T) {
+		e := newEnv(t, 1, true)
+		e.mustReconcile()
+		e.wantMachines(1)
+		e.setRotations(ncRotation)
+		e.mustReconcile()
+		if conditions.IsTrue(e.cp(), controlplanev1.InitializedCondition) {
+			t.Fatal("the control plane is initialized")
+		}
+		if e.secrets().Rotation != nil {
+			t.Fatal("the rotation began before the control plane was initialized")
+		}
+		if _, ok := e.secretsSecret().Annotations[secrets.RecordAnnotation]; ok {
+			t.Error("the secrets Secret records a rotation before the control plane was initialized")
+		}
+		if cp := e.cp(); cp.Status.Rotation != nil {
+			t.Errorf("status.rotation %+v before the control plane was initialized", cp.Status.Rotation)
+		}
+		wantConditionReason(t, e.cp(), controlplanev1.RotatingCondition, metav1.ConditionFalse, controlplanev1.NotRotatingReason, "")
+		e.wantNoRotationWrite()
+	})
 	t.Run("an install runs", func(t *testing.T) {
 		e := newEnv(t, 1, true)
 		f, _ := e.rotating(1)

@@ -282,7 +282,7 @@ func TestWorkerRevocationOfAFullList(t *testing.T) {
 		t.Errorf("reconcile = %+v", res)
 	}
 	c := conditions.Get(e.config("w-1"), bootstrapv1.NodeRemovedCondition)
-	if c == nil || c.Reason != bootstrapv1.RevokedListFullReason || !strings.Contains(c.Message, "chalkctl rotate os-ca") || !machineutil.HasHook(e.machineObj("w-1")) {
+	if c == nil || c.Reason != bootstrapv1.RevokedListFullReason || !strings.Contains(c.Message, "kinds os-ca and kubernetes-ca in the ChalkosControlPlane's spec.rotations") || !machineutil.HasHook(e.machineObj("w-1")) {
 		t.Fatalf("NodeRemoved = %+v", c)
 	}
 	if n, _ := e.fake.Node(cpAddr); n.Prunes != 1 {

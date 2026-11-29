@@ -466,7 +466,7 @@ func TestControlPlaneRevocationOfAFullList(t *testing.T) {
 	if got := e.prunes(addrs[ms[0].Name]); got != prunes+1 {
 		t.Errorf("%d prunes, want %d", got, prunes+1)
 	}
-	wantConditionReason(t, e.cp(), controlplanev1.ScalingDownCondition, metav1.ConditionTrue, controlplanev1.RevokedListFullReason, "chalkctl rotate os-ca")
+	wantConditionReason(t, e.cp(), controlplanev1.ScalingDownCondition, metav1.ConditionTrue, controlplanev1.RevokedListFullReason, "it waits for this deletion")
 	if ev := nextEvent(rec); !strings.Contains(ev, "Warning") {
 		t.Errorf("event %q, want a warning", ev)
 	}

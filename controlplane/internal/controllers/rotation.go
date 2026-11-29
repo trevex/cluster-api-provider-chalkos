@@ -214,11 +214,14 @@ func (e *documentsError) Unwrap() error { return e.err }
 
 // rotationNodes lists the nodes that take part in a rotation: every Machine of the Cluster,
 // workers included, that is not being deleted and whose ChalkosConfig reports it installed,
-// sorted by name, with the documents it is installed with. A Machine whose installed node does
-// not answer takes part, so that the rotation waits for it. wait is what keeps the step from
-// running, as it follows "waits for ": an install that runs, built from the secrets as they were;
-// an installed Machine without an InternalIP to reach its node at; a Machine whose ChalkosConfig
-// is gone. It is empty when nothing does.
+// sorted by name, with the documents of the current spec.files and its ChalkosConfig's files,
+// which may differ from those it was installed with. The rotation reads its fields from them, as
+// the service-account key's finish reads serviceAccount.maxTokenExpirationSeconds; a change of
+// such a field every node holds alike holds new Machines (FixedFieldChanged), not the rotation.
+// A Machine whose installed node does not answer takes part, so that the rotation waits for it.
+// wait is what keeps the step from running, as it follows "waits for ": an install that runs,
+// built from the secrets as they were; an installed Machine without an InternalIP to reach its
+// node at; a Machine whose ChalkosConfig is gone. It is empty when nothing does.
 func (r *ChalkosControlPlaneReconciler) rotationNodes(ctx context.Context, s *scope) (nodes []rotation.Node, wait string, err error) {
 	inCluster := client.MatchingLabels{clusterv1.ClusterNameLabel: s.cluster.Name}
 	var machines clusterv1.MachineList
