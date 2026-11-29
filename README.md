@@ -934,8 +934,9 @@ then scales the MachineDeployment to two workers and back to one, and checks tha
 carries its hook and that the removed worker's Node is gone and its node revoked: the control
 plane lists it among the revoked nodes in its Kubernetes status, which the test reads from chalkd
 through a NodePort Service on the kind node. This step takes a few minutes more and a third VM,
-of 2 GiB. It then rotates the Kubernetes CAs with `proceed: finish` and scales the workers to two
-as the rotation begins. Once the rotation finished, the secrets must hold the new CAs alone, the
+of 2 GiB. It then rotates the Kubernetes CAs with `proceed: accept`. At the pause after the accept
+phase it scales the workers to two, waits for the new worker to be Ready, and raises `proceed` to
+`finish`. Once the rotation finished, the secrets must hold the new CAs alone, the
 three nodes must be Ready through the kubeconfig Secret, which trusts the new Kubernetes CA alone,
 and the worker that joined during the rotation must trust it alone too. Last, the test deletes the
 cluster and waits until its Machines and VMs are gone. A run takes about 12 minutes on the lab. It

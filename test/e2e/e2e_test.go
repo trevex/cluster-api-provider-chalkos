@@ -129,9 +129,9 @@ func TestLab(t *testing.T) {
 	l.checkHooks(ctx)
 	t.Logf("the workers scaled 1 → 2 → 1 in %s; %s was removed and revoked", since(scaled), removed)
 
-	// 6. A rotation of the Kubernetes CAs with proceed finish runs to its end while the workers
-	// scale to two: the worker that joins during the rotation trusts the new CA alone, and the
-	// kubeconfig Secret reaches the cluster, whose three nodes are Ready.
+	// 6. A rotation of the Kubernetes CAs pauses after its accept phase, a second worker joins at
+	// the pause, and the rotation then runs to its end: the worker that joined during it trusts
+	// the new CA alone, and the kubeconfig Secret reaches the cluster, whose three nodes are Ready.
 	l.rotateKubernetesCAs(ctx)
 	t.Logf("the Kubernetes CAs rotated after %s", since(start))
 

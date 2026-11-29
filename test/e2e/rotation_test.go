@@ -24,6 +24,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/client-go/tools/clientcmd"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -125,10 +126,11 @@ func (l *lab) waitForTrustAlone(ctx context.Context, machine, name, certificate 
 	})
 }
 
-// rotateKubernetesCAs rotates the Kubernetes CAs with proceed finish and raises the workers to two
-// right after the rotation begins. Once it finished, the secrets hold new CAs alone, the three
-// nodes are Ready through the kubeconfig Secret, which trusts the new Kubernetes CA alone, and the
-// worker that joined during the rotation trusts it alone too.
+// rotateKubernetesCAs rotates the Kubernetes CAs with proceed accept, raises the workers to two at
+// the pause after the accept phase and waits for the new worker to be Ready, then raises proceed
+// to finish. Once the rotation finished, the secrets hold new CAs alone, the three nodes are Ready
+// through the kubeconfig Secret, which trusts the new Kubernetes CA alone, and the worker that
+// joined during the rotation trusts it alone too.
 func (l *lab) rotateKubernetesCAs(ctx context.Context) {
 	l.t.Helper()
 	const id = "e2e-kubernetes-ca"
@@ -141,11 +143,19 @@ func (l *lab) rotateKubernetesCAs(ctx context.Context) {
 		l.t.Fatal(err)
 	}
 	start := time.Now()
-	l.rotate(ctx, id, controlplanev1.RotateKubernetesCA, controlplanev1.ProceedFinish)
-	l.waitForRotation(ctx, "the rotation of the Kubernetes CAs to begin", 5*time.Minute, func(cp *controlplanev1.ChalkosControlPlane) bool {
-		return cp.Status.Rotation != nil && cp.Status.Rotation.ID == id || rotated(id)(cp)
+	l.rotate(ctx, id, controlplanev1.RotateKubernetesCA, controlplanev1.ProceedAccept)
+	paused := l.waitForRotation(ctx, "the rotation of the Kubernetes CAs to pause after its accept phase", 30*time.Minute, func(cp *controlplanev1.ChalkosControlPlane) bool {
+		c := meta.FindStatusCondition(cp.Status.Conditions, controlplanev1.RotatingCondition)
+		return c != nil && c.Reason == controlplanev1.RotationWaitingForProceedReason || rotated(id)(cp)
 	})
+	if r := paused.Status.Rotation; r == nil || r.ID != id || r.Phase != controlplanev1.RotationPhaseAccept {
+		l.t.Fatalf("status.rotation at the pause: %+v", r)
+	}
+	// The worker joins at the pause, with the trust of the accept phase, and the rest of the
+	// rotation brings it along.
 	l.scaleWorkers(ctx, 2)
+	l.waitForMachinesReady(ctx, 3, 30*time.Minute)
+	l.rotate(ctx, id, controlplanev1.RotateKubernetesCA, controlplanev1.ProceedFinish)
 	l.waitForRotation(ctx, "the rotation of the Kubernetes CAs to finish", 45*time.Minute, rotated(id))
 	l.t.Logf("rotated the Kubernetes CAs in %s", since(start))
 	// The workload client reaches the cluster with the kubeconfig Secret, which the API server
