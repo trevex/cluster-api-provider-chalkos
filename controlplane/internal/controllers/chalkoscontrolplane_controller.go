@@ -122,9 +122,9 @@ type ChalkosControlPlaneReconciler struct {
 
 	// renewalsMu guards renewals.
 	renewalsMu sync.Mutex
-	// renewals are when to look at the workers' node certificates of each Cluster next, by its UID.
-	// They live only in memory: a restarted controller looks at once.
-	renewals map[types.UID]time.Time
+	// renewals are the state of the looks at the workers' node certificates of each Cluster, by
+	// its UID. They live only in memory: a restarted controller looks at once.
+	renewals map[types.UID]renewalState
 }
 
 // +kubebuilder:rbac:groups=controlplane.cluster.x-k8s.io,resources=chalkoscontrolplanes,verbs=get;list;watch;update;patch

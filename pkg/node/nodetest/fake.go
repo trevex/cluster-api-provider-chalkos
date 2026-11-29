@@ -128,6 +128,8 @@ type Fake struct {
 	mu     sync.Mutex
 	nodes  map[string]*Node
 	images map[string]*ociimage.Artifact
+	// expiryReads counts the NodeCertificateExpiry calls.
+	expiryReads int
 }
 
 var _ node.Client = (*Fake)(nil)
@@ -441,10 +443,19 @@ func (f *Fake) PruneRevoked(_ context.Context, addr string, _ clustersecrets.Sec
 	return &kubernetesv1.PruneRevokedResponse{ListLength: 100, ListCapacity: 90_000}, nil
 }
 
-// NodeCertificateExpiry answers the NodeCertificateExpiry of the machine at addr installed as name.
+// ExpiryReads counts the NodeCertificateExpiry calls of every machine.
+func (f *Fake) ExpiryReads() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.expiryReads
+}
+
+// NodeCertificateExpiry answers the NodeCertificateExpiry of the machine at addr installed as name,
+// and counts the call, also one that fails.
 func (f *Fake) NodeCertificateExpiry(_ context.Context, addr string, _ clustersecrets.Secrets, name string) (time.Time, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.expiryReads++
 	n, err := f.installed(addr, name)
 	if err != nil {
 		return time.Time{}, err

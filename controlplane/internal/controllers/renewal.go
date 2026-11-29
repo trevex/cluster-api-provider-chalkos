@@ -52,15 +52,53 @@ const renewalCheck = time.Hour
 // be read or renewed.
 const renewalRetry = 5 * time.Minute
 
-// renewalReads bounds how many workers' node certificates are read at once.
-const renewalReads = 10
+// renewalCalls bounds how many workers the controller reads and renews at once.
+const renewalCalls = 10
 
-// renewAt is when the controller renews a node certificate that expires at notAfter: once two
-// thirds of a node certificate's lifetime, pki.LeafValidity, have passed, as chalkd renews its own
-// (pki.RenewAt). The node's Status reports the expiry alone, so the lifetime is the one the node
-// CA issues with.
+// renewalLead is how long before chalkd's own renewal point the controller renews, so that it
+// renews first and a worker's chalkd never tries the cluster's endpoint.
+const renewalLead = 24 * time.Hour
+
+// renewAt is when the controller renews a node certificate that expires at notAfter: renewalLead
+// before two thirds of a node certificate's lifetime, pki.LeafValidity, have passed, which is when
+// chalkd renews its own (pki.RenewAt). The node's Status reports the expiry alone, so the lifetime
+// is the one the node CA issues with.
 func renewAt(notAfter time.Time) time.Time {
-	return notAfter.Add(-pki.LeafValidity / 3)
+	return notAfter.Add(-pki.LeafValidity/3 - renewalLead)
+}
+
+// renewalState is what the controller keeps between its looks at the workers of one Cluster.
+type renewalState struct {
+	// next is when to look next.
+	next time.Time
+	// capped are the workers whose renewal the node CA's expiry stops, which were reported.
+	capped map[string]bool
+}
+
+// outcome is what one look did with one worker.
+type outcome int
+
+const (
+	// skipped: not due, of an unknown expiry, revoked or unreachable; logged when it matters.
+	skipped outcome = iota
+	renewed
+	failed
+	// capped: the node CA expires before a new certificate would outlast the current one.
+	capped
+)
+
+// workerResult is what one look found and did for one worker.
+type workerResult struct {
+	outcome outcome
+	// due is when the worker's certificate falls due, for one not due yet; zero otherwise.
+	due time.Time
+	// expires is the current certificate's expiry; notAfter the new one's, once renewed.
+	expires, notAfter time.Time
+	// failure says why the renewal failed, as the condition names it.
+	failure string
+	// log is a line to log for a skip that matters; empty for none.
+	log string
+	err error
 }
 
 // reconcileRenewal renews the node certificates of the cluster's workers, and returns when to look
@@ -70,167 +108,228 @@ func renewAt(notAfter time.Time) time.Time {
 // certificate and delivers it, as chalkctl node renew does. Control planes sign their own and are
 // left out.
 //
-// It looks at most every renewalCheck, or earlier when a certificate falls due, and every
-// renewalRetry while one fails; in between it reads and writes nothing. It does not run in a pass
-// that took another step, nor while a rotation of the OS CA or the node CA runs, whose refresh
-// hands every node a certificate of the node CA it issues with. A worker the control planes list as
-// revoked, or whose revocation the secrets record as not refreshed, is not renewed, nor is any
-// while no control plane says which workers are revoked. The NodeCertificatesRenewed condition
-// names the workers whose renewal failed; a worker that does not answer is no failure and is read
-// again at the next look. A failure holds no other step.
+// It looks every renewalCheck, or earlier when a certificate falls due, and after renewalRetry
+// while one fails; in between it reads and writes nothing. It does not run in a pass that took
+// another step, nor while a rotation of the OS CA or the node CA runs, whose refresh hands every
+// node a certificate of the node CA it issues with. A worker the control planes list as revoked, or
+// whose revocation the secrets record as not refreshed, is not renewed, nor is any while no control
+// plane says which workers are revoked. Workers are read and renewed concurrently.
+//
+// The NodeCertificatesRenewed condition names the workers whose renewal failed; a failure holds no
+// other step. A worker that does not answer is no failure: MachineHealthCheck watches it, and the
+// next look reads it again (see unreachable). A worker whose renewal the node CA's expiry stops is
+// no failure either: the condition notes it and a Warning event reports it once.
 func (r *ChalkosControlPlaneReconciler) reconcileRenewal(ctx context.Context, s *scope, sec clustersecrets.Secrets) (ctrl.Result, error) {
 	if s.stepped {
 		return ctrl.Result{}, nil
 	}
 	now := r.clock().Now()
-	if next := r.nextRenewal(s.cluster.UID); now.Before(next) {
-		return ctrl.Result{RequeueAfter: next.Sub(now)}, nil
+	state := r.renewalState(s.cluster.UID)
+	if now.Before(state.next) {
+		return ctrl.Result{RequeueAfter: state.next.Sub(now)}, nil
 	}
 	if rot := sec.Rotation; rot != nil && (rot.Kind == clustersecrets.RotateOSCA || rot.Kind == clustersecrets.RotateNodeCA) {
 		// The rotation's own requeues look again once it is finished.
 		return ctrl.Result{}, nil
 	}
 	log := ctrl.LoggerFrom(ctx)
-	var failures []string
-	done := func(next time.Time) ctrl.Result {
-		cond := metav1.Condition{Type: controlplanev1.NodeCertificatesRenewedCondition, Status: metav1.ConditionTrue, Reason: controlplanev1.NodeCertificatesRenewedReason}
-		if len(failures) > 0 {
-			msg := "Renewing the node certificates of the workers failed: " + strings.Join(failures, "; ")
-			cond.Status, cond.Reason, cond.Message = metav1.ConditionFalse, controlplanev1.NodeCertificateRenewalFailedReason, machineutil.Truncate(msg)
-			machineutil.Event(r.Recorder, s.cp, nil, corev1.EventTypeWarning, "NodeCertificateRenewalFailed", "RenewNodeCertificate", "%s", cond.Message)
-			next = sooner(next, now.Add(renewalRetry))
-		}
-		s.renewed = &cond
-		r.setNextRenewal(s.cluster.UID, next)
-		return ctrl.Result{RequeueAfter: next.Sub(now)}
-	}
-
 	nodes, _, err := r.installedNodes(ctx, s, true)
-	if docsErr := (*documentsError)(nil); errors.As(err, &docsErr) {
-		failures = append(failures, err.Error())
-		return done(now.Add(renewalCheck)), nil
-	} else if err != nil {
+	var docsErr *documentsError
+	switch {
+	case errors.As(err, &docsErr):
+		return r.renewalDone(s, state, now, now.Add(renewalCheck), []string{err.Error()}, nil, sec), nil
+	case err != nil:
 		return ctrl.Result{}, err
 	}
-	expiries := make([]time.Time, len(nodes))
-	readErrs := make([]error, len(nodes))
+	// The revoked nodes are read before the workers, as they read the scope's statuses, which are
+	// not for concurrent use; they matter only once a worker is due.
+	var revoked map[string]bool
+	var revokedErr error
+	if len(nodes) > 0 {
+		revoked, revokedErr = r.revokedNodes(ctx, s, sec)
+	}
+	results := make([]workerResult, len(nodes))
 	var g errgroup.Group
-	g.SetLimit(renewalReads)
+	g.SetLimit(renewalCalls)
 	for i, n := range nodes {
 		g.Go(func() error {
-			callCtx, cancel := context.WithTimeout(ctx, r.readTimeout())
-			defer cancel()
-			expiries[i], readErrs[i] = r.Node.NodeCertificateExpiry(callCtx, n.Address, sec, n.Name)
+			results[i] = r.renewWorker(ctx, sec, n.Name, n.Address, sdk.NodeNames(n.Name, n.Documents), now, revoked, revokedErr)
 			return nil
 		})
 	}
 	_ = g.Wait()
 
 	next := now.Add(renewalCheck)
-	var revoked map[string]bool
-	var revokedErr error
-	for i, n := range nodes {
-		exp, err := expiries[i], readErrs[i]
-		switch {
-		case unreachable(err):
-			// MachineHealthCheck watches a worker that is down; the next check reads it again.
-			log.Info("The worker does not answer; reading its node certificate's expiry at the next check", "machine", n.Name, "error", err.Error())
-			continue
-		case err != nil:
-			log.Info("Reading the node certificate's expiry failed", "machine", n.Name, "error", err.Error())
-			failures = append(failures, readFailure(n.Name, err))
-			continue
-		case exp.IsZero():
-			// A node that does not report its expiry is not renewed.
-			continue
-		case now.Before(renewAt(exp)):
-			next = sooner(next, renewAt(exp))
-			continue
+	var failures, cappedNames []string
+	for i, res := range results {
+		name := nodes[i].Name
+		switch res.outcome {
+		case skipped:
+			if !res.due.IsZero() {
+				next = sooner(next, res.due)
+			}
+			if res.log != "" {
+				log.Info(res.log, "machine", name, "error", errText(res.err))
+			}
+		case failed:
+			log.Info("Renewing the node certificate failed", "machine", name, "error", errText(res.err))
+			failures = append(failures, name+": "+res.failure)
+		case capped:
+			cappedNames = append(cappedNames, name)
+			if !state.capped[name] {
+				msg := fmt.Sprintf("Not renewing the node certificate of the worker %s: %s", name, res.failure)
+				log.Info(msg, "machine", name)
+				machineutil.Event(r.Recorder, s.cp, nil, corev1.EventTypeWarning, "NodeCertificateNotRenewable", "RenewNodeCertificate", "%s", msg)
+			}
+		case renewed:
+			msg := fmt.Sprintf("Renewed the node certificate of the worker %s, which expired %s; the new one expires %s",
+				name, res.expires.UTC().Format(time.RFC3339), res.notAfter.UTC().Format(time.RFC3339))
+			log.Info(msg, "machine", name)
+			machineutil.Event(r.Recorder, s.cp, nil, corev1.EventTypeNormal, "NodeCertificateRenewed", "RenewNodeCertificate", "%s", msg)
 		}
-		if revoked == nil && revokedErr == nil {
-			revoked, revokedErr = r.revokedNodes(ctx, s, sec)
-		}
-		switch {
-		case revokedErr != nil:
-			failures = append(failures, fmt.Sprintf("%s: cannot tell whether it is revoked: %v", n.Name, revokedErr))
-			continue
-		case revoked[n.Name]:
-			log.Info("Not renewing the node certificate of a revoked worker", "machine", n.Name)
-			continue
-		}
-		notAfter, err := r.renewNode(ctx, sec, n.Name, n.Address, sdk.NodeNames(n.Name, n.Documents), exp, now)
-		if unreachable(err) {
-			log.Info("The worker does not answer; renewing its node certificate at the next check", "machine", n.Name, "error", err.Error())
-			continue
-		}
-		if err != nil {
-			log.Info("Renewing the node certificate failed", "machine", n.Name, "error", err.Error())
-			failures = append(failures, fmt.Sprintf("%s: %s", n.Name, node.ConditionError(err)))
-			continue
-		}
-		msg := fmt.Sprintf("Renewed the node certificate of the worker %s, which expired %s; the new one expires %s",
-			n.Name, exp.UTC().Format(time.RFC3339), notAfter.UTC().Format(time.RFC3339))
-		log.Info(msg, "machine", n.Name)
-		machineutil.Event(r.Recorder, s.cp, nil, corev1.EventTypeNormal, "NodeCertificateRenewed", "RenewNodeCertificate", "%s", msg)
 	}
-	return done(next), nil
+	return r.renewalDone(s, state, now, next, failures, cappedNames, sec), nil
 }
 
-// readFailure says why the expiry of the node certificate of the worker name could not be read;
-// for a certificate that expired, also how to renew it.
-func readFailure(name string, err error) string {
-	msg := fmt.Sprintf("%s: reading its expiry: %s", name, node.ConditionError(err))
-	if invalid := (x509.CertificateInvalidError{}); errors.As(err, &invalid) && invalid.Reason == x509.Expired {
-		msg += "; renew it with chalkctl node renew " + name
+// renewalDone sets the NodeCertificatesRenewed condition from the failures and the workers the
+// node CA caps, records the state of the look, and returns when to look next: at next, or after
+// renewalRetry while a renewal fails.
+func (r *ChalkosControlPlaneReconciler) renewalDone(s *scope, state renewalState, now, next time.Time, failures, cappedNames []string, sec clustersecrets.Secrets) ctrl.Result {
+	cond := metav1.Condition{Type: controlplanev1.NodeCertificatesRenewedCondition, Status: metav1.ConditionTrue, Reason: controlplanev1.NodeCertificatesRenewedReason}
+	if len(cappedNames) > 0 {
+		cond.Message = fmt.Sprintf("The node CA expires %s, so the node certificates of the %s are not renewed; rotate the node CA",
+			nodeCAExpiry(sec), names("worker", cappedNames))
 	}
-	return msg
+	if len(failures) > 0 {
+		msg := "Renewing the node certificates of the workers failed: " + strings.Join(failures, "; ")
+		if cond.Message != "" {
+			msg += ". " + cond.Message
+		}
+		cond.Status, cond.Reason, cond.Message = metav1.ConditionFalse, controlplanev1.NodeCertificateRenewalFailedReason, msg
+		machineutil.Event(r.Recorder, s.cp, nil, corev1.EventTypeWarning, "NodeCertificateRenewalFailed", "RenewNodeCertificate", "%s", machineutil.Truncate(msg))
+		next = sooner(next, now.Add(renewalRetry))
+	}
+	cond.Message = machineutil.Truncate(cond.Message)
+	s.renewed = &cond
+	state.next = next
+	state.capped = map[string]bool{}
+	for _, name := range cappedNames {
+		state.capped[name] = true
+	}
+	r.setRenewalState(s.cluster.UID, state)
+	return ctrl.Result{RequeueAfter: next.Sub(now)}
 }
 
-// unreachable tells whether err says the node did not answer, which the controller does not report
-// as a failed renewal, rather than that it refused: a certificate that does not verify, as one that
-// expired, is a refusal, and needs chalkctl node renew.
-func unreachable(err error) bool {
-	if !node.Unreachable(err) {
-		return false
+// nodeCAExpiry is the date the node CA of sec expires, as the condition says it.
+func nodeCAExpiry(sec clustersecrets.Secrets) string {
+	ca, err := pki.ParseCertificate([]byte(sec.NodeCA.Certificate))
+	if err != nil {
+		return "soon"
 	}
-	var invalid x509.CertificateInvalidError
-	var unknown x509.UnknownAuthorityError
-	var hostname x509.HostnameError
-	return !errors.As(err, &invalid) && !errors.As(err, &unknown) && !errors.As(err, &hostname)
+	return "on " + ca.NotAfter.UTC().Format(time.DateOnly)
 }
 
-// renewNode issues the node name at addr a node certificate for names from the node CA of sec at
-// now, delivers it and returns when it expires. It refuses when the node CA would cap the new
-// certificate at the old one's expiry, old: only a rotation of the node CA renews it then.
-func (r *ChalkosControlPlaneReconciler) renewNode(ctx context.Context, sec clustersecrets.Secrets, name, addr string, names pki.NodeNames, old, now time.Time) (time.Time, error) {
+// renewWorker reads the expiry of the node certificate of the worker name at addr and, once it is
+// due at now and the worker is not revoked, issues it a certificate for names from the node CA of
+// sec and delivers it. It writes nothing but its result, so that several run at once.
+func (r *ChalkosControlPlaneReconciler) renewWorker(ctx context.Context, sec clustersecrets.Secrets, name, addr string, names pki.NodeNames, now time.Time, revoked map[string]bool, revokedErr error) workerResult {
+	readCtx, cancel := context.WithTimeout(ctx, r.readTimeout())
+	exp, err := r.Node.NodeCertificateExpiry(readCtx, addr, sec, name)
+	cancel()
+	switch {
+	case unreachable(err):
+		return workerResult{log: "The worker does not answer; reading its node certificate's expiry at the next check", err: err}
+	case err != nil:
+		return workerResult{outcome: failed, failure: "reading its expiry: " + refusal(name, err), err: err}
+	case exp.IsZero():
+		// A node that does not report its expiry is not renewed.
+		return workerResult{}
+	case now.Before(renewAt(exp)):
+		return workerResult{due: renewAt(exp)}
+	case revokedErr != nil:
+		return workerResult{outcome: failed, failure: "cannot tell whether it is revoked: " + revokedErr.Error(), err: revokedErr}
+	case revoked[name]:
+		return workerResult{log: "Not renewing the node certificate of a revoked worker"}
+	}
 	nodeCA, err := pki.ParseCertificate([]byte(sec.NodeCA.Certificate))
 	if err != nil {
-		return time.Time{}, fmt.Errorf("the node CA: %w", err)
+		return workerResult{outcome: failed, failure: "the node CA does not parse", err: err}
 	}
-	if !nodeCA.NotAfter.After(old) {
-		return time.Time{}, fmt.Errorf("the node CA expires %s, before a new node certificate would outlast the current one; rotate the node CA",
-			nodeCA.NotAfter.UTC().Format(time.DateOnly))
+	if !nodeCA.NotAfter.After(exp) {
+		return workerResult{outcome: capped, failure: fmt.Sprintf("the node CA expires on %s, before a new node certificate would outlast the current one; rotate the node CA",
+			nodeCA.NotAfter.UTC().Format(time.DateOnly))}
 	}
 	cert, err := pki.IssueNode(sec.NodeCA, names, now)
 	if err != nil {
-		return time.Time{}, err
+		return workerResult{outcome: failed, failure: "issuing its certificate: " + err.Error(), err: err}
 	}
 	leaf, err := pki.ParseCertificate([]byte(cert.Certificate))
 	if err != nil {
-		return time.Time{}, err
+		return workerResult{outcome: failed, failure: "issuing its certificate: " + err.Error(), err: err}
 	}
-	callCtx, cancel := context.WithTimeout(ctx, r.readTimeout())
+	deliverCtx, cancel := context.WithTimeout(ctx, machineutil.HookCallTimeout)
 	defer cancel()
-	warnings, err := r.Node.DeliverNodeCertificate(callCtx, addr, sec, name, cert)
-	if err != nil {
-		return time.Time{}, err
+	warnings, err := r.Node.DeliverNodeCertificate(deliverCtx, addr, sec, name, cert)
+	switch {
+	case unreachable(err):
+		return workerResult{log: "The worker does not answer; renewing its node certificate at the next check", err: err}
+	case err != nil:
+		return workerResult{outcome: failed, failure: refusal(name, err), err: err}
 	}
 	for _, w := range warnings {
 		ctrl.LoggerFrom(ctx).Info("The node warns about its new node certificate", "machine", name, "warning", w)
 	}
-	return leaf.NotAfter, nil
+	return workerResult{outcome: renewed, expires: exp, notAfter: leaf.NotAfter}
 }
 
+// errText is err's text for a log line; empty for none.
+func errText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+// x509Error is the certificate verification error in err's chain; nil when there is none.
+func x509Error(err error) error {
+	var invalid x509.CertificateInvalidError
+	var unknown x509.UnknownAuthorityError
+	var hostname x509.HostnameError
+	switch {
+	case errors.As(err, &invalid):
+		return invalid
+	case errors.As(err, &unknown):
+		return unknown
+	case errors.As(err, &hostname):
+		return hostname
+	}
+	return nil
+}
+
+// unreachable tells whether err says the worker did not answer, which the controller does not
+// report as a failed renewal, rather than that it refused. One rule decides: an error that
+// node.Unreachable counts, a node that does not answer, answers in maintenance mode
+// (sdk.ErrNotInstalled) or as another node (sdk.ErrOtherNode), is unreachable unless a certificate
+// verification error is in its chain, as for a certificate that expired, which is a refusal.
+func unreachable(err error) bool {
+	return node.Unreachable(err) && x509Error(err) == nil
+}
+
+// refusal says why the worker name refused, as the condition names it. A certificate verification
+// error reads as a fixed phrase: its text holds the time of the check, which would change the
+// condition at each look.
+func refusal(name string, err error) string {
+	var invalid x509.CertificateInvalidError
+	switch x := x509Error(err); {
+	case x == nil:
+		return node.ConditionError(err)
+	case errors.As(x, &invalid) && invalid.Reason == x509.Expired:
+		return "its node certificate expired; renew it with chalkctl node renew " + name
+	case errors.As(x, new(x509.HostnameError)):
+		return "the address serves another node's certificate"
+	}
+	return "its certificate does not verify against the OS CAs"
+}
 // revokedNodes are the nodes not to renew: those the control planes list as revoked, read once per
 // reconcile, and those whose revocation the secrets record as not refreshed, which the list may
 // have dropped. It fails while no control plane says which nodes are revoked.
@@ -268,26 +367,31 @@ func sooner(a, b time.Time) time.Time {
 	return a
 }
 
-// nextRenewal is when to look at the workers' node certificates of the Cluster of the UID next;
-// zero before the controller looked.
-func (r *ChalkosControlPlaneReconciler) nextRenewal(uid types.UID) time.Time {
+// renewalState is the state of the last look at the workers of the Cluster of the UID; zero before
+// the controller looked.
+func (r *ChalkosControlPlaneReconciler) renewalState(uid types.UID) renewalState {
 	r.renewalsMu.Lock()
 	defer r.renewalsMu.Unlock()
 	return r.renewals[uid]
 }
 
-// setNextRenewal records when to look at the workers' node certificates of the Cluster of the UID
-// next.
-func (r *ChalkosControlPlaneReconciler) setNextRenewal(uid types.UID, next time.Time) {
+// nextRenewal is when to look at the workers' node certificates of the Cluster of the UID next;
+// zero before the controller looked.
+func (r *ChalkosControlPlaneReconciler) nextRenewal(uid types.UID) time.Time {
+	return r.renewalState(uid).next
+}
+
+// setRenewalState records the state of a look at the workers of the Cluster of the UID.
+func (r *ChalkosControlPlaneReconciler) setRenewalState(uid types.UID, state renewalState) {
 	r.renewalsMu.Lock()
 	defer r.renewalsMu.Unlock()
 	if r.renewals == nil {
-		r.renewals = map[types.UID]time.Time{}
+		r.renewals = map[types.UID]renewalState{}
 	}
-	r.renewals[uid] = next
+	r.renewals[uid] = state
 }
 
-// forgetRenewal drops when to look at the workers' node certificates of the Cluster of the UID.
+// forgetRenewal drops the state of the looks at the workers of the Cluster of the UID.
 func (r *ChalkosControlPlaneReconciler) forgetRenewal(uid types.UID) {
 	r.renewalsMu.Lock()
 	defer r.renewalsMu.Unlock()

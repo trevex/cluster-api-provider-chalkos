@@ -44,9 +44,10 @@ What works:
   Kubernetes CAs, the service-account key and the encryption key. Machines are created, replaced
   and deleted during a rotation, and the kubeconfig Secret follows each of its phases. The CAs'
   expiry is reported, and an opt-in policy rotates them before they expire.
-- Renewing the workers' node certificates: the control plane issues each worker a new one from
-  the node CA before it expires, as [Node certificates](#node-certificates) describes, so the
-  cluster's endpoint needs to forward only the API server's port.
+- Renewing the nodes' node certificates: control planes renew their own, and the control plane
+  issues each worker a new one from the node CA before it expires, as
+  [Node certificates](#node-certificates) describes, so the cluster's endpoint needs to forward
+  only the API server's port.
 - Replacing the only Machine of a one-replica control plane by deleting it: the replacement
   joins etcd before the old Machine leaves it.
 - Deleting a cluster: the control plane waits until the cluster's worker Machines and
@@ -61,8 +62,7 @@ What does not work yet:
   `spec.rollout.after`, to replace them.
 - etcd's alarms, such as `NOSPACE`: chalkd does not report them, so `EtcdMemberHealthy` says
   only whether the member answers.
-- Stopping a rotation once it began, and rotating the nodes' own node certificates, which are
-  renewed instead: control planes renew their own, and the control plane renews the workers'.
+- Stopping a rotation once it began, and rotating the nodes' own node certificates.
 
 The end-to-end test covers one control plane and one worker on KubeVirt through
 [CAPK](https://github.com/kubernetes-sigs/cluster-api-provider-kubevirt), with the workers scaled
@@ -704,26 +704,30 @@ control plane's chalkd for one through the cluster's endpoint, on chalkd's port 
 load balancers forward only the API server's port: CAPK's Service, for one, forwards only 6443.
 
 The control plane therefore renews the workers' node certificates itself. It holds the node CA
-and reaches every node's chalkd directly. At most once an hour, and when a worker's certificate
-falls due, it reads each installed worker's certificate expiry from chalkd's status. A worker
-whose certificate is past two thirds of its lifetime gets a new one from the node CA, which the
-control plane delivers to its chalkd, as `chalkctl node renew` does, and the event
-`NodeCertificateRenewed` names it. The control plane does not renew:
+and reaches every node's chalkd directly. Every hour, and when a worker's certificate falls due,
+it reads each installed worker's certificate expiry from chalkd's status. A worker whose
+certificate has less than a third of a year and one day left gets a new one from the node CA, a
+day before its chalkd would ask for one itself. The control plane delivers it to the worker's
+chalkd, as `chalkctl node renew` does, and the event `NodeCertificateRenewed` names it. The
+control plane does not renew:
 
 - a control plane's certificate, which the node renews itself;
 - a worker the control planes list as revoked, or whose revocation the cluster's secrets record
   as not refreshed, and no worker while no control plane says which nodes are revoked;
 - any certificate while a rotation of the OS CA or the node CA runs, whose refresh issues every
   node a certificate of the new node CA;
-- a certificate that a new one would not outlast because the node CA expires first; rotate the
-  node CA then.
+- a certificate that a new one would not outlast because the node CA expires first. The
+  condition `NodeCertificatesRenewed` stays `True` and its message names such workers and says
+  to rotate the node CA; the event `NodeCertificateNotRenewable` reports each worker once.
 
 A worker that does not answer is logged and read again at the next check; a MachineHealthCheck
-watches its health. When a worker answers and refuses, or its certificate cannot be renewed, the
-condition `NodeCertificatesRenewed` turns `False` with the reason `RenewalFailed`. Its message
-names each such worker and why, and the event `NodeCertificateRenewalFailed` says the same. The
-control plane tries again five minutes later, and a failure holds no other step. A worker whose
-certificate expired no longer verifies, and the message names `chalkctl node renew` for it.
+watches its health. This includes a node that answers in maintenance mode or as another node,
+unless its certificate fails verification. When a worker refuses, or its certificate cannot be
+renewed, the condition `NodeCertificatesRenewed` turns `False` with the reason `RenewalFailed`.
+Its message names each such worker and why, and the event `NodeCertificateRenewalFailed` says
+the same. The control plane tries again five minutes later, and a failure holds no other step. A
+worker whose certificate expired no longer verifies, and the message names `chalkctl node renew`
+for it.
 
 ### Rotating with chalkctl as a break-glass
 

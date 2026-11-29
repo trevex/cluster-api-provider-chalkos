@@ -194,8 +194,8 @@ func TestRenewalTellsAnExpiredWorkerFromAnUnreachableOne(t *testing.T) {
 	if err == nil || unreachable(err) {
 		t.Fatalf("an expired worker: %v, want a refusal", err)
 	}
-	if msg := readFailure("w1", err); !strings.Contains(msg, "chalkctl node renew w1") {
-		t.Errorf("failure %q, want it to name chalkctl node renew", msg)
+	if msg := refusal("w1", err); msg != "its node certificate expired; renew it with chalkctl node renew w1" || strings.Contains(msg, "unreachable") {
+		t.Errorf("refusal %q, want the fixed phrase that names chalkctl node renew", msg)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 	defer cancel()
@@ -211,7 +211,7 @@ func TestRenewalLooksWhenAWorkerFallsDue(t *testing.T) {
 	s := e.secrets()
 	now := e.clock.Now()
 	due := 10 * time.Minute
-	e.renewalWorker("w1", "10.0.1.1", now.Add(pki.LeafValidity/3+due))
+	e.renewalWorker("w1", "10.0.1.1", now.Add(pki.LeafValidity/3+renewalLead+due))
 	e.restart()
 	if res := e.mustReconcile(); res.RequeueAfter <= 0 || res.RequeueAfter > due {
 		t.Errorf("RequeueAfter = %v, want at most %v", res.RequeueAfter, due)
@@ -322,10 +322,12 @@ func TestRenewalReportsAFailingWorker(t *testing.T) {
 	e.wantRenewedCondition(metav1.ConditionTrue, "")
 }
 
-// A node CA that expires before a new certificate would outlast the current one renews nothing;
-// the condition says to rotate it.
+// A node CA that expires before a new certificate would outlast the current one renews nothing.
+// That is no failure: the condition notes it, a Warning event reports it once, and the controller
+// looks again at the next check, not after renewalRetry.
 func TestRenewalUnderAnExpiringNodeCA(t *testing.T) {
 	e := newEnv(t, 1, true)
+	rec := events.NewFakeRecorder(20)
 	s := e.shortLivedCAs(0, 20*day)
 	e.controlPlanes(1)
 	caCert, err := pki.ParseCertificate([]byte(s.NodeCA.Certificate))
@@ -334,7 +336,59 @@ func TestRenewalUnderAnExpiringNodeCA(t *testing.T) {
 	}
 	e.renewalWorker("w1", "10.0.1.1", caCert.NotAfter)
 	e.restart()
+	e.r.Recorder = rec
 	e.mustReconcile()
 	e.wantRenewed("10.0.1.1", "w1", 0, s)
-	e.wantRenewedCondition(metav1.ConditionFalse, "rotate the node CA")
+	e.wantRenewedCondition(metav1.ConditionTrue, "worker w1 are not renewed; rotate the node CA")
+	if next := e.r.nextRenewal(e.cluster().UID).Sub(e.clock.Now()); next != renewalCheck {
+		t.Errorf("next look in %v, want %v", next, renewalCheck)
+	}
+	if ev := nextEvent(rec); !strings.Contains(ev, "NodeCertificateNotRenewable") || !strings.Contains(ev, "w1") {
+		t.Errorf("event %q, want w1 reported", ev)
+	}
+	e.clock.Step(renewalCheck)
+	e.mustReconcile()
+	for ev := nextEvent(rec); ev != ""; ev = nextEvent(rec) {
+		if strings.Contains(ev, "NodeCertificateNotRenewable") {
+			t.Errorf("w1 reported again: %q", ev)
+		}
+	}
+	e.wantRenewedCondition(metav1.ConditionTrue, "rotate the node CA")
+}
+
+// Between looks a pass reads no worker's certificate.
+func TestRenewalIdlePassReadsNothing(t *testing.T) {
+	e := newEnv(t, 1, true)
+	e.controlPlanes(1)
+	e.renewalWorker("w1", "10.0.1.1", e.clock.Now().Add(300*day))
+	e.restart()
+	e.mustReconcile()
+	if n := e.fake.ExpiryReads(); n != 1 {
+		t.Fatalf("%d reads in the look, want 1", n)
+	}
+	e.clock.Step(renewalCheck - time.Minute)
+	e.mustReconcile()
+	e.mustReconcile()
+	if n := e.fake.ExpiryReads(); n != 1 {
+		t.Errorf("%d reads after two idle passes, want still 1", n)
+	}
+}
+
+// A pass that took another step, here the creation of a Machine, renews nothing; the next pass does.
+func TestRenewalSkipsASteppedPass(t *testing.T) {
+	e := newEnv(t, 1, true)
+	e.controlPlanes(1)
+	s := e.secrets()
+	e.renewalWorker("w1", "10.0.1.1", e.clock.Now().Add(30*day))
+	e.restart()
+	reads := e.fake.ExpiryReads()
+	e.setReplicas(3)
+	e.mustReconcile()
+	e.wantMachines(2)
+	if n := e.fake.ExpiryReads(); n != reads {
+		t.Errorf("%d reads in the pass that created a Machine, want none", n-reads)
+	}
+	e.wantRenewed("10.0.1.1", "w1", 0, s)
+	e.mustReconcile()
+	e.wantRenewed("10.0.1.1", "w1", 1, s)
 }
