@@ -56,6 +56,9 @@ func setStatus(s *scope) {
 	if s.expiring != nil {
 		conditions.Set(s.cp, *s.expiring)
 	}
+	if s.renewed != nil {
+		conditions.Set(s.cp, *s.renewed)
+	}
 	if !s.listed {
 		return
 	}

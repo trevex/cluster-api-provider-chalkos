@@ -44,6 +44,9 @@ What works:
   Kubernetes CAs, the service-account key and the encryption key. Machines are created, replaced
   and deleted during a rotation, and the kubeconfig Secret follows each of its phases. The CAs'
   expiry is reported, and an opt-in policy rotates them before they expire.
+- Renewing the workers' node certificates: the control plane issues each worker a new one from
+  the node CA before it expires, as [Node certificates](#node-certificates) describes, so the
+  cluster's endpoint needs to forward only the API server's port.
 - Replacing the only Machine of a one-replica control plane by deleting it: the replacement
   joins etcd before the old Machine leaves it.
 - Deleting a cluster: the control plane waits until the cluster's worker Machines and
@@ -58,8 +61,8 @@ What does not work yet:
   `spec.rollout.after`, to replace them.
 - etcd's alarms, such as `NOSPACE`: chalkd does not report them, so `EtcdMemberHealthy` says
   only whether the member answers.
-- Stopping a rotation once it began, and rotating chalkd's own leaf certificates, which chalkd
-  renews itself.
+- Stopping a rotation once it began, and rotating the nodes' own node certificates, which are
+  renewed instead: control planes renew their own, and the control plane renews the workers'.
 
 The end-to-end test covers one control plane and one worker on KubeVirt through
 [CAPK](https://github.com/kubernetes-sigs/cluster-api-provider-kubevirt), with the workers scaled
@@ -693,6 +696,34 @@ kubeconfigs and restart their workloads. Clients that trust only the old CA stop
 finish. Use the policy only where nothing outside the cluster holds the CAs, or watch
 `CertificatesExpiring` and rotate through `spec.rotations` instead.
 
+### Node certificates
+
+Each node's chalkd serves a node certificate that the node CA issues for a year. A control plane
+signs its own new one once two thirds of that year have passed. A worker's chalkd would ask a
+control plane's chalkd for one through the cluster's endpoint, on chalkd's port 50000, and many
+load balancers forward only the API server's port: CAPK's Service, for one, forwards only 6443.
+
+The control plane therefore renews the workers' node certificates itself. It holds the node CA
+and reaches every node's chalkd directly. At most once an hour, and when a worker's certificate
+falls due, it reads each installed worker's certificate expiry from chalkd's status. A worker
+whose certificate is past two thirds of its lifetime gets a new one from the node CA, which the
+control plane delivers to its chalkd, as `chalkctl node renew` does, and the event
+`NodeCertificateRenewed` names it. The control plane does not renew:
+
+- a control plane's certificate, which the node renews itself;
+- a worker the control planes list as revoked, or whose revocation the cluster's secrets record
+  as not refreshed, and no worker while no control plane says which nodes are revoked;
+- any certificate while a rotation of the OS CA or the node CA runs, whose refresh issues every
+  node a certificate of the new node CA;
+- a certificate that a new one would not outlast because the node CA expires first; rotate the
+  node CA then.
+
+The condition `NodeCertificatesRenewed` is `False` with the reason `RenewalFailed` while a
+worker's certificate cannot be read or renewed, and its message names each such worker and why;
+the event `NodeCertificateRenewalFailed` says the same. The control plane tries again five
+minutes later, and a failure holds no other step. A worker whose certificate expired no longer
+verifies and needs `chalkctl node renew`.
+
 ### Rotating with chalkctl as a break-glass
 
 `chalkctl rotate` can still rotate a cluster the providers manage, for when the control plane
@@ -848,7 +879,9 @@ that certificate alone. Each new fingerprint is recorded, with the time it was s
 ChalkosConfig's `status.maintenanceFingerprints`, which keeps the last 10. Compare them with
 fingerprints obtained from the machines out of band to check after the fact that no install went to
 another host. Once installed, a node presents a certificate that the cluster's node CA issued, and
-the providers verify it.
+the providers verify it. The control plane renews the workers' certificates over that verified
+connection, as [Node certificates](#node-certificates) describes, so the cluster's endpoint
+needs to forward only the API server's port, not chalkd's.
 
 An image can carry the cluster's OS CA, set when the image is built. A machine that boots such an
 image accepts only clients whose certificates that OS CA issued, also in maintenance mode, so no

@@ -92,7 +92,7 @@ func (r *ChalkosControlPlaneReconciler) reconcileRotation(ctx context.Context, s
 	case settled:
 		log.Info("Recorded the rotation that ended outside the provider as finished")
 	}
-	// rotationNodes lists the Machines below at the version pinned here. An install that begins
+	// installedNodes lists the Machines below at the version pinned here. An install that begins
 	// meanwhile moves the Secret on (secrets.FenceInstall), so the Step fails with ErrConflict
 	// rather than leave out a Machine that installs from the secrets of before it.
 	store.Pin()
@@ -137,7 +137,7 @@ func (r *ChalkosControlPlaneReconciler) reconcileRotation(ctx context.Context, s
 		}
 	}
 
-	nodes, wait, err := r.rotationNodes(ctx, s)
+	nodes, wait, err := r.installedNodes(ctx, s, false)
 	var docsErr *documentsError
 	switch {
 	case errors.As(err, &docsErr):
@@ -218,8 +218,9 @@ func (e *documentsError) Error() string {
 
 func (e *documentsError) Unwrap() error { return e.err }
 
-// rotationNodes lists the nodes that take part in a rotation: every Machine of the Cluster,
-// workers included, that is not being deleted and whose ChalkosConfig reports it installed,
+// installedNodes lists the nodes that take part in a rotation: every Machine of the Cluster,
+// workers included, that is not being deleted and whose ChalkosConfig reports it installed; with
+// workersOnly, the workers among them, whose node certificates the control plane renews. They are
 // sorted by name, with the documents of the current spec.files and its ChalkosConfig's files,
 // which may differ from those it was installed with. The rotation reads its fields from them, as
 // the service-account key's finish reads serviceAccount.maxTokenExpirationSeconds; a change of
@@ -228,7 +229,7 @@ func (e *documentsError) Unwrap() error { return e.err }
 // wait is what keeps the step from running, as it follows "waits for ": an install that runs,
 // built from the secrets as they were; an installed Machine without an InternalIP to reach its
 // node at; a Machine whose ChalkosConfig is gone. It is empty when nothing does.
-func (r *ChalkosControlPlaneReconciler) rotationNodes(ctx context.Context, s *scope) (nodes []rotation.Node, wait string, err error) {
+func (r *ChalkosControlPlaneReconciler) installedNodes(ctx context.Context, s *scope, workersOnly bool) (nodes []rotation.Node, wait string, err error) {
 	inCluster := client.MatchingLabels{clusterv1.ClusterNameLabel: s.cluster.Name}
 	var machines clusterv1.MachineList
 	if err := r.APIReader.List(ctx, &machines, client.InNamespace(s.cluster.Namespace), inCluster); err != nil {
@@ -246,7 +247,7 @@ func (r *ChalkosControlPlaneReconciler) rotationNodes(ctx context.Context, s *sc
 	for i := range machines.Items {
 		m := &machines.Items[i]
 		ref := m.Spec.Bootstrap.ConfigRef
-		if !m.DeletionTimestamp.IsZero() || ref.APIGroup != bootstrapv1.GroupVersion.Group || ref.Kind != "ChalkosConfig" {
+		if !m.DeletionTimestamp.IsZero() || ref.APIGroup != bootstrapv1.GroupVersion.Group || ref.Kind != "ChalkosConfig" || workersOnly && util.IsControlPlaneMachine(m) {
 			continue
 		}
 		cfg := cfgs[ref.Name]
