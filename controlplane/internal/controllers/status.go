@@ -53,6 +53,9 @@ func setStatus(s *scope) {
 	case !conditions.Has(s.cp, controlplanev1.RotatingCondition):
 		conditions.Set(s.cp, metav1.Condition{Type: controlplanev1.RotatingCondition, Status: metav1.ConditionFalse, Reason: controlplanev1.NotRotatingReason})
 	}
+	if s.expiring != nil {
+		conditions.Set(s.cp, *s.expiring)
+	}
 	if !s.listed {
 		return
 	}

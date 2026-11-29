@@ -196,8 +196,8 @@ func (r *ChalkosControlPlaneReconciler) Reconcile(ctx context.Context, req ctrl.
 		conditionlog.Changes(ctrl.LoggerFrom(ctx), before, cp.Status.Conditions,
 			controlplanev1.InitializedCondition, controlplanev1.AvailableCondition,
 			controlplanev1.ScalingUpCondition, controlplanev1.MachinesReadyCondition,
-			controlplanev1.ScalingDownCondition, controlplanev1.RollingOutCondition, controlplanev1.RemediatingCondition, controlplanev1.RotatingCondition, controlplanev1.EtcdClusterHealthyCondition,
-			controlplanev1.ControlPlaneComponentsHealthyCondition, controlplanev1.DeletingCondition)
+			controlplanev1.ScalingDownCondition, controlplanev1.RollingOutCondition, controlplanev1.RemediatingCondition, controlplanev1.RotatingCondition, controlplanev1.CertificatesExpiringCondition,
+			controlplanev1.EtcdClusterHealthyCondition, controlplanev1.ControlPlaneComponentsHealthyCondition, controlplanev1.DeletingCondition)
 		if err := s.patch(ctx); err != nil {
 			rerr = kerrors.NewAggregate([]error{rerr, err})
 		}
@@ -262,6 +262,9 @@ type scope struct {
 	// rotating is the Rotating condition the rotation step set; nil when it did not run, which
 	// keeps the condition as it is.
 	rotating *metav1.Condition
+	// expiring is the CertificatesExpiring condition the expiry step set; nil before the control
+	// plane is initialized, which keeps the condition as it is.
+	expiring *metav1.Condition
 }
 
 // nodeStatus is a node's answer to KubernetesStatus.
@@ -284,7 +287,8 @@ func (s *scope) patch(ctx context.Context) error {
 			controlplanev1.AvailableCondition, controlplanev1.InitializedCondition,
 			controlplanev1.MachinesReadyCondition, controlplanev1.ScalingUpCondition,
 			controlplanev1.ScalingDownCondition, controlplanev1.RollingOutCondition, controlplanev1.RemediatingCondition, controlplanev1.RotatingCondition,
-			controlplanev1.EtcdClusterHealthyCondition, controlplanev1.ControlPlaneComponentsHealthyCondition, controlplanev1.DeletingCondition,
+			controlplanev1.CertificatesExpiringCondition, controlplanev1.EtcdClusterHealthyCondition, controlplanev1.ControlPlaneComponentsHealthyCondition,
+			controlplanev1.DeletingCondition,
 		}},
 		patch.WithStatusObservedGeneration{})
 }
@@ -410,6 +414,11 @@ func (r *ChalkosControlPlaneReconciler) reconcile(ctx context.Context, s *scope)
 	if !s.initialized() {
 		return res, nil
 	}
+	expiry, err := r.reconcileExpiry(s, sec)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	res = earliest(res, expiry)
 	renew, err := r.reconcileKubeconfig(ctx, s, sec)
 	if err != nil {
 		return ctrl.Result{}, err

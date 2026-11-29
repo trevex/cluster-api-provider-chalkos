@@ -61,8 +61,9 @@ const requeueNow = time.Millisecond
 // it is sent again.
 const rotationTimeout = 5 * time.Minute
 
-// reconcileRotation takes one step of the rotation chooseRotation picks, on every installed
-// Machine of the Cluster, and returns the secrets as stored after it, for the steps that follow.
+// reconcileRotation takes one step of the rotation chooseRotation picks, or policyRotation while
+// no rotation runs and no entry of spec.rotations waits, on every installed Machine of the
+// Cluster, and returns the secrets as stored after it, for the steps that follow.
 // It does not run before the control plane is initialized, nor in a pass that took another step,
 // and waits while a control-plane Machine is being deleted or the bootstrap provider reports an
 // install running, which narrows the window in which a node is installed from the secrets of just
@@ -93,6 +94,14 @@ func (r *ChalkosControlPlaneReconciler) reconcileRotation(ctx context.Context, s
 		return ctrl.Result{}, sec, err
 	}
 	c, foreign := chooseRotation(s.cp, store.Record(), loaded.Rotation)
+	if c == nil && loaded.Rotation == nil {
+		// The policy reads the secrets as stored, in which a CA a rotation replaced is new.
+		list, err := sdk.Expiries(layers.All(), loaded)
+		if err != nil {
+			return ctrl.Result{}, loaded, fmt.Errorf("the CAs' expiry: %w", err)
+		}
+		c = policyRotation(s.cp, store.Record(), list, r.clock().Now())
+	}
 	waiting := ""
 	// stored are the secrets as the step leaves them, which the deferred mirror and the caller read.
 	stored := loaded
