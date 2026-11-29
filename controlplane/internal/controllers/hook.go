@@ -475,8 +475,9 @@ func (r *ChalkosControlPlaneReconciler) revokeControlPlane(ctx context.Context, 
 			// The list is the cluster's: another control plane has no more room. The message
 			// leaves out the prune, which only some passes make, so that it stays the same.
 			return r.hookWaits(s, m, "RevokeNode", controlplanev1.RevokedListFullReason, fmt.Sprintf(
-				"the node of the Machine %s is not revoked: %s; PruneRevoked made too little room; rotate the cluster's CAs with chalkctl rotate os-ca and chalkctl rotate kubernetes-ca, "+
-					"after which PruneRevoked drops the nodes revoked before them, or remove the annotation %s to delete the Machine without revoking its node",
+				"the node of the Machine %s is not revoked: %s; PruneRevoked made too little room; a rotation of the cluster's CAs would make room, but it waits for this deletion: "+
+					"remove the annotation %s to delete the Machine without revoking its node, or rotate the CAs with chalkctl rotate os-ca and chalkctl rotate kubernetes-ca while the Cluster is paused, "+
+					"after which PruneRevoked drops the nodes revoked before them",
 				m.Name, node.ConditionError(err), machineutil.HookAnnotation))
 		}
 		ctrl.LoggerFrom(ctx).Info("A control plane did not revoke the node", "machine", m.Name, "through", p.Name, "error", err.Error())

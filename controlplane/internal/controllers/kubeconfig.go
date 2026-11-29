@@ -54,8 +54,10 @@ const defaultKubeconfigTTL = 24 * time.Hour
 
 // reconcileKubeconfig keeps the cluster's kubeconfig Secret, <cluster>-kubeconfig, whose client
 // certificate is issued again once two thirds of its validity passed. It returns how long until
-// then. A kubeconfig Secret the ChalkosControlPlane does not control, such as one the user
-// created, is left as it is.
+// then. It is also issued again once it trusts other Kubernetes CAs than the secrets hold, or its
+// certificate is not of the CA they issue kubeconfigs from, as after a phase of a rotation of the
+// Kubernetes CAs. A kubeconfig Secret the ChalkosControlPlane does not control, such as one the
+// user created, is left as it is.
 func (r *ChalkosControlPlaneReconciler) reconcileKubeconfig(ctx context.Context, s *scope, sec clustersecrets.Secrets) (time.Duration, error) {
 	now := r.clock().Now()
 	key := client.ObjectKey{Namespace: s.cluster.Namespace, Name: secret.Name(s.cluster.Name, secret.Kubeconfig)}
@@ -70,8 +72,10 @@ func (r *ChalkosControlPlaneReconciler) reconcileKubeconfig(ctx context.Context,
 		s.cp.Status.KubeconfigExpiresAt = nil
 		return 0, nil
 	default:
-		// A certificate that cannot be read is issued again.
-		if cert, err := kubeconfigCert(existing.Data[secret.KubeconfigDataName]); err == nil && now.Before(pki.RenewAt(cert)) {
+		// A certificate that cannot be read is issued again, and so is a kubeconfig that is not
+		// current for the secrets, as after a phase of a rotation of the Kubernetes CAs.
+		data := existing.Data[secret.KubeconfigDataName]
+		if cert, err := kubeconfigCert(data); err == nil && now.Before(pki.RenewAt(cert)) && kubeconfigCurrent(data, cert, sec) {
 			s.cp.Status.KubeconfigExpiresAt = &metav1.Time{Time: cert.NotAfter}
 			return pki.RenewAt(cert).Sub(now), nil
 		}
@@ -125,4 +129,22 @@ func kubeconfigCert(data []byte) (*x509.Certificate, error) {
 		err = errors.New("the kubeconfig's user has no client certificate")
 	}
 	return cert, err
+}
+
+// kubeconfigCurrent tells whether the kubeconfig trusts the Kubernetes CAs of sec, in their order,
+// and its client certificate cert is of the CA sec issues kubeconfigs from. A rotation of the
+// Kubernetes CAs changes either at each of its phases.
+func kubeconfigCurrent(data []byte, cert *x509.Certificate, sec clustersecrets.Secrets) bool {
+	cfg, err := clientcmd.Load(data)
+	if err != nil {
+		return false
+	}
+	bundle := sec.Kubernetes.CABundle()
+	for _, c := range cfg.Clusters {
+		if string(c.CertificateAuthorityData) != bundle {
+			return false
+		}
+	}
+	ca, err := pki.ParseCertificate([]byte(sec.KubeconfigCA().Certificate))
+	return err == nil && cert.CheckSignatureFrom(ca) == nil
 }

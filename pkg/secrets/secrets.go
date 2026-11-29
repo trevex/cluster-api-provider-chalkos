@@ -43,16 +43,23 @@ func Name(cluster string) string { return cluster + "-chalkos-secrets" }
 // Get loads the secrets of cluster, the Cluster's namespace and name. ok is false when the Secret
 // does not exist, or when c is a cache that does not hold it yet.
 func Get(ctx context.Context, c client.Reader, cluster client.ObjectKey) (s clustersecrets.Secrets, ok bool, err error) {
+	s, _, ok, err = GetVersion(ctx, c, cluster)
+	return s, ok, err
+}
+
+// GetVersion is Get that also returns the Secret's resourceVersion, at which FenceInstall checks
+// that the secrets did not change since.
+func GetVersion(ctx context.Context, c client.Reader, cluster client.ObjectKey) (s clustersecrets.Secrets, version string, ok bool, err error) {
 	var secret corev1.Secret
 	err = c.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: Name(cluster.Name)}, &secret)
 	if apierrors.IsNotFound(err) {
-		return clustersecrets.Secrets{}, false, nil
+		return clustersecrets.Secrets{}, "", false, nil
 	}
 	if err != nil {
-		return clustersecrets.Secrets{}, false, err
+		return clustersecrets.Secrets{}, "", false, err
 	}
 	s, err = decode(&secret)
-	return s, err == nil, err
+	return s, secret.ResourceVersion, err == nil, err
 }
 
 // Ensure loads the secrets of cluster or generates them at now, in a Secret owned by owner and

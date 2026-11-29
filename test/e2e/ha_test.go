@@ -40,6 +40,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
+	"sigs.k8s.io/cluster-api/util/conditions"
+
+	chalkosclient "github.com/trevex/chalkos/pkg/client"
 
 	controlplanev1 "github.com/trevex/cluster-api-provider-chalkos/controlplane/api/v1alpha1"
 	"github.com/trevex/cluster-api-provider-chalkos/pkg/node"
@@ -49,11 +52,11 @@ import (
 const controlPlaneLabel = "node-role.kubernetes.io/control-plane"
 
 // TestHA scales the lab's control plane 1 → 3, checks that a change of a fixed field is refused,
-// scales the workers away, remediates a control plane whose VM stops, rolls the control plane with
-// maxSurge 1 and with maxSurge 0, and scales it back to one. Each step waits until the Machines'
-// nodes are Ready and etcd lists one healthy member per control plane, and the removed control
-// planes are revoked, oldest first, their Nodes gone. It needs about 12 GiB for its VMs at the
-// peak: four control planes while a roll surges.
+// scales the workers away, rotates the OS CA with a pause, remediates a control plane whose VM
+// stops, rolls the control plane with maxSurge 1 and with maxSurge 0, and scales it back to one.
+// Each step waits until the Machines' nodes are Ready and etcd lists one healthy member per control
+// plane, and the removed control planes are revoked, oldest first, their Nodes gone. It needs about
+// 12 GiB for its VMs at the peak: four control planes while a roll surges.
 func TestHA(t *testing.T) {
 	l := newLab(t)
 	ctx := t.Context()
@@ -86,6 +89,10 @@ func TestHA(t *testing.T) {
 		ms, err := l.machinesOf(ctx, false)
 		return err == nil && len(ms) == 0, fmt.Sprintf("%d worker Machines", len(ms)), err
 	})
+
+	// 3b. The OS CA rotates at three control planes, pausing after its accept phase until proceed is
+	// raised; the remediation and the rolls below run on the rotated trust.
+	l.rotateOSCA(ctx, oldestFirst)
 
 	// 4. A MachineHealthCheck remediates the control plane whose VM stops.
 	l.remediate(ctx)
@@ -544,4 +551,61 @@ func machineNames(ms []clusterv1.Machine) []string {
 		names = append(names, m.Name)
 	}
 	return names
+}
+
+// rotateOSCA rotates the OS CA with proceed accept, checks that the rotation pauses once every node
+// trusts the new OS CA beside the old one and switches nothing yet, raises proceed to finish and
+// waits for the end. The secrets then hold the new OS CA alone, and the provider and the test still
+// reach every control plane with admin certificates of it: each trusts the new OS CA alone, etcd
+// lists the three members healthy and the control plane stays available.
+func (l *lab) rotateOSCA(ctx context.Context, cps []clusterv1.Machine) {
+	l.t.Helper()
+	const id = "e2e-os-ca"
+	before, err := l.secrets(ctx)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	start := time.Now()
+	l.rotate(ctx, id, controlplanev1.RotateOSCA, controlplanev1.ProceedAccept)
+	cp := l.waitForRotation(ctx, "the rotation of the OS CA to pause after its accept phase", 30*time.Minute, func(cp *controlplanev1.ChalkosControlPlane) bool {
+		c := meta.FindStatusCondition(cp.Status.Conditions, controlplanev1.RotatingCondition)
+		return c != nil && c.Reason == controlplanev1.RotationWaitingForProceedReason || rotated(id)(cp)
+	})
+	if r := cp.Status.Rotation; r == nil || r.ID != id || r.Phase != controlplanev1.RotationPhaseAccept || !ptr.Deref(r.Applied, false) || !strings.Contains(r.WaitingFor, "switch") {
+		l.t.Fatalf("status.rotation at the pause: %+v", r)
+	}
+	mid, err := l.secrets(ctx)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	if mid.OSCA.Certificate != before.OSCA.Certificate || len(mid.Accepted.OSCA) != 1 {
+		l.t.Fatalf("at the pause after the accept phase the OS CA switched (%v) and %d OS CAs are accepted besides it, want 1",
+			mid.OSCA.Certificate != before.OSCA.Certificate, len(mid.Accepted.OSCA))
+	}
+	l.t.Logf("the rotation of the OS CA paused after its accept phase in %s", since(start))
+
+	l.rotate(ctx, id, controlplanev1.RotateOSCA, controlplanev1.ProceedFinish)
+	l.waitForRotation(ctx, "the rotation of the OS CA to finish", 45*time.Minute, rotated(id))
+	after, err := l.secrets(ctx)
+	if err != nil {
+		l.t.Fatal(err)
+	}
+	if after.Rotation != nil || after.OSCA.Certificate == before.OSCA.Certificate || len(after.Accepted.OSCA) != 0 {
+		l.t.Fatalf("after the rotation the secrets record the rotation %v, a new OS CA %v and %d accepted ones",
+			after.Rotation, after.OSCA.Certificate != before.OSCA.Certificate, len(after.Accepted.OSCA))
+	}
+	// The test reads every node, and wantMembers etcd, with admin certificates of the new OS CA
+	// alone, which the nodes accept only once they trust it.
+	for _, m := range cps {
+		l.waitForTrustAlone(ctx, m.Name, chalkosclient.NameOSCA, after.OSCA.Certificate)
+	}
+	l.wantMembers(ctx, cps)
+	l.waitFor(ctx, "the control plane to be available and etcd healthy", 10*time.Minute, func(ctx context.Context) (bool, string, error) {
+		if err := l.c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: clusterName}, cp); err != nil {
+			return false, "", err
+		}
+		return conditions.IsTrue(cp, controlplanev1.AvailableCondition) && conditions.IsTrue(cp, controlplanev1.EtcdClusterHealthyCondition),
+			conditionsSummary(cp.Status.Conditions, controlplanev1.AvailableCondition, controlplanev1.EtcdClusterHealthyCondition), nil
+	})
+	l.t.Logf("rotated the OS CA in %s", since(start))
 }

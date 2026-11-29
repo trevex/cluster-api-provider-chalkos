@@ -11,6 +11,7 @@ rules:
   verbs:
   - create
   - get
+  - patch
 - apiGroups:
   - authentication.k8s.io
   resources:

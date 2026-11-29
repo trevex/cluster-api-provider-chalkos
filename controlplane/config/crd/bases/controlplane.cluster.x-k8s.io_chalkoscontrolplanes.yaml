@@ -310,6 +310,83 @@ spec:
                         type: object
                     type: object
                 type: object
+              rotationPolicy:
+                description: |-
+                  RotationPolicy starts rotations of the CAs before they expire, while no entry of rotations
+                  waits to run.
+                minProperties: 1
+                properties:
+                  rotateBeforeSeconds:
+                    description: |-
+                      RotateBeforeSeconds starts a rotation of a CA once it expires within this many seconds, with
+                      proceed finish: it skips the pauses in which the operator acts on the new values. Unset, no
+                      rotation starts by itself. It must lie between a day and three years, less than the node CA's
+                      five years of validity, so a CA a rotation just made is never due at once.
+                    format: int32
+                    maximum: 94608000
+                    minimum: 86400
+                    type: integer
+                type: object
+              rotations:
+                description: |-
+                  Rotations are rotations of the cluster's CAs and keys, run one at a time in list order: the
+                  first entry whose id status.rotations does not record as finished runs next. A rotation
+                  cannot be stopped once it began; removing its entry only keeps it at its next pause.
+                items:
+                  description: ChalkosControlPlaneRotation is a rotation of the cluster's
+                    CAs or keys that the user asks for.
+                  properties:
+                    id:
+                      description: |-
+                        ID names the rotation. A rotation whose ID status.rotations records as finished never runs
+                        again, so the entry may stay in the list, as in git. IDs beginning with auto- are the
+                        rotation policy's.
+                      maxLength: 63
+                      minLength: 1
+                      pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$
+                      type: string
+                      x-kubernetes-validations:
+                      - message: ids beginning with auto- are the rotation policy's
+                        rule: '!self.startsWith(''auto-'')'
+                    kind:
+                      description: Kind is what the rotation replaces. It cannot change
+                        once set.
+                      enum:
+                      - os-ca
+                      - node-ca
+                      - kubernetes-ca
+                      - service-account-key
+                      - encryption-key
+                      type: string
+                    proceed:
+                      default: accept
+                      description: |-
+                        Proceed is how far the rotation may go past the pauses its kind asks for, in which the
+                        operator acts before it goes on: issue client files, images or kubeconfigs from the new
+                        values, or restart workloads that hold the old ones. It defaults to accept and can only be
+                        raised.
+                      enum:
+                      - accept
+                      - switch
+                      - finish
+                      type: string
+                  required:
+                  - id
+                  - kind
+                  type: object
+                  x-kubernetes-validations:
+                  - message: a rotation's kind cannot change; give a rotation of another
+                      kind its own id
+                    rule: self.kind == oldSelf.kind
+                  - message: 'a rotation''s proceed cannot go back: the pauses it
+                      passed stay passed'
+                    rule: '{''accept'': 0, ''switch'': 1, ''finish'': 2}[self.?proceed.orValue(''accept'')]
+                      >= {''accept'': 0, ''switch'': 1, ''finish'': 2}[oldSelf.?proceed.orValue(''accept'')]'
+                maxItems: 16
+                type: array
+                x-kubernetes-list-map-keys:
+                - id
+                x-kubernetes-list-type: map
               version:
                 description: |-
                   Version is the Kubernetes version the control planes run. The chalkos image they install
@@ -344,11 +421,39 @@ spec:
                   BootstrappedMachine is the control-plane Machine that Bootstrap was called on, recorded
                   before the call so that a retry after a crash does not call Bootstrap on a second Machine.
                 type: string
+              certificates:
+                description: |-
+                  Certificates are when the CAs of the cluster's secrets expire: the OS CA, the node CA, then
+                  the Kubernetes, front-proxy, etcd and kubelet serving CAs.
+                items:
+                  description: CertificateStatus is when a CA of the cluster's secrets
+                    expires.
+                  properties:
+                    name:
+                      description: Name is the CA's, as a node's status names it,
+                        such as "OS CA" or "etcd CA".
+                      maxLength: 64
+                      minLength: 1
+                      type: string
+                    notAfter:
+                      description: NotAfter is when the CA expires.
+                      format: date-time
+                      type: string
+                  required:
+                  - name
+                  - notAfter
+                  type: object
+                maxItems: 16
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               conditions:
                 description: |-
                   Conditions are the ChalkosControlPlane's current observations. Known condition types are
                   Available, Initialized, MachinesReady, ScalingUp, ScalingDown, RollingOut, Remediating,
-                  EtcdClusterHealthy, ControlPlaneComponentsHealthy, Deleting and Paused.
+                  Rotating, CertificatesExpiring, EtcdClusterHealthy, ControlPlaneComponentsHealthy, Deleting
+                  and Paused.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -485,6 +590,101 @@ spec:
                   targeted by this control plane.
                 format: int32
                 type: integer
+              rotation:
+                description: |-
+                  Rotation is the rotation that runs, as the cluster's secrets Secret records it; unset while
+                  none does.
+                properties:
+                  applied:
+                    description: Applied is true once every node confirmed the phase.
+                    type: boolean
+                  id:
+                    description: |-
+                      ID is the rotation's id: an entry's of spec.rotations, or auto-<kind>-<date> for one the
+                      rotation policy started.
+                    maxLength: 63
+                    minLength: 1
+                    type: string
+                  kind:
+                    description: Kind is what the rotation replaces.
+                    enum:
+                    - os-ca
+                    - node-ca
+                    - kubernetes-ca
+                    - service-account-key
+                    - encryption-key
+                    type: string
+                  phase:
+                    description: Phase is the phase the rotation is in.
+                    enum:
+                    - accept
+                    - switch
+                    - refresh
+                    - finish
+                    type: string
+                  source:
+                    description: Source says what started the rotation.
+                    enum:
+                    - spec
+                    - policy
+                    type: string
+                  startedAt:
+                    description: StartedAt is when the rotation began.
+                    format: date-time
+                    type: string
+                  waitingFor:
+                    description: |-
+                      WaitingFor is what keeps the rotation from moving on, as the Rotating condition says it;
+                      empty when nothing does.
+                    maxLength: 1024
+                    type: string
+                required:
+                - id
+                - kind
+                - phase
+                - source
+                - startedAt
+                type: object
+              rotations:
+                description: |-
+                  Rotations are the last 16 rotations the control plane finished, the newest last, as the
+                  cluster's secrets Secret records them. A rotation of an id listed here never runs again.
+                items:
+                  description: RotationOutcome is a rotation the control plane finished.
+                  properties:
+                    finishedAt:
+                      description: FinishedAt is when the rotation ended.
+                      format: date-time
+                      type: string
+                    id:
+                      maxLength: 63
+                      minLength: 1
+                      type: string
+                    kind:
+                      description: RotationKind names what a rotation replaces, as
+                        chalkctl rotate names it.
+                      enum:
+                      - os-ca
+                      - node-ca
+                      - kubernetes-ca
+                      - service-account-key
+                      - encryption-key
+                      type: string
+                    source:
+                      description: RotationSource says what started a rotation.
+                      enum:
+                      - spec
+                      - policy
+                      type: string
+                  required:
+                  - finishedAt
+                  - id
+                  - kind
+                  - source
+                  type: object
+                maxItems: 16
+                type: array
+                x-kubernetes-list-type: atomic
               selector:
                 description: |-
                   Selector is the label selector, in string format, that the scale subresource and tools

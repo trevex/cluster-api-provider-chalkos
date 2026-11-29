@@ -91,6 +91,9 @@ const (
 	// controlPlaneWait is how soon a worker that waits for the Cluster's control plane is
 	// reconciled again in case the Cluster's watch missed the update that initialized it.
 	controlPlaneWait = time.Minute
+	// requeueNow is the shortest requeue, of an install that found the cluster's secrets changed
+	// since it read them: reconcile again at once.
+	requeueNow = time.Millisecond
 )
 
 const (
@@ -143,7 +146,7 @@ type ChalkosConfigReconciler struct {
 // +kubebuilder:rbac:groups=cluster.x-k8s.io,resources=clusters,verbs=get;list;watch
 // +kubebuilder:rbac:groups=cluster.x-k8s.io,resources=machines,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=controlplane.cluster.x-k8s.io,resources=chalkoscontrolplanes,verbs=get;list;watch
-// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;create
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 // SetupWithManager registers the reconciler with mgr.
@@ -291,7 +294,7 @@ func (r *ChalkosConfigReconciler) reconcile(ctx context.Context, s *scope) (ctrl
 		s.set(metav1.ConditionFalse, bootstrapv1.WaitingForControlPlaneReason, "The Cluster's control plane is not initialized yet")
 		return ctrl.Result{RequeueAfter: controlPlaneWait}, nil
 	}
-	sec, ok, err := secrets.Get(ctx, r.APIReader, client.ObjectKeyFromObject(s.cluster))
+	sec, version, ok, err := secrets.GetVersion(ctx, r.APIReader, client.ObjectKeyFromObject(s.cluster))
 	switch {
 	case err != nil:
 		return ctrl.Result{}, err
@@ -307,7 +310,7 @@ func (r *ChalkosConfigReconciler) reconcile(ctx context.Context, s *scope) (ctrl
 	if t := s.cfg.Status.LastInstallTime; t != nil && time.Since(t.Time) < rebootGrace {
 		return r.verify(ctx, s, addr, sec, false)
 	}
-	return r.install(ctx, s, addr, sec)
+	return r.install(ctx, s, addr, sec, version)
 }
 
 // ensureDataSecret creates the Machine's data Secret, a marker the infrastructure provider waits
@@ -347,8 +350,9 @@ func (r *ChalkosConfigReconciler) ensureDataSecret(ctx context.Context, s *scope
 // which holds the cluster's documents.
 var errNoChalkosControlPlane = errors.New("a ChalkosConfig needs a ChalkosControlPlane: the Cluster's controlPlaneRef names none")
 
-// install reads and checks the image, builds the documents and installs the machine at addr.
-func (r *ChalkosConfigReconciler) install(ctx context.Context, s *scope, addr string, sec clustersecrets.Secrets) (ctrl.Result, error) {
+// install reads and checks the image, builds the documents and installs the machine at addr with
+// the cluster's secrets sec, read at the Secret's resourceVersion version.
+func (r *ChalkosConfigReconciler) install(ctx context.Context, s *scope, addr string, sec clustersecrets.Secrets, version string) (ctrl.Result, error) {
 	if !s.cluster.Spec.ControlPlaneEndpoint.IsValid() {
 		s.set(metav1.ConditionFalse, bootstrapv1.WaitingForInfrastructureReason, "The Cluster has no controlPlaneEndpoint yet")
 		return ctrl.Result{RequeueAfter: machineutil.RetryAfter}, nil
@@ -421,9 +425,24 @@ func (r *ChalkosConfigReconciler) install(ctx context.Context, s *scope, addr st
 		log.Info("Reached the machine in maintenance mode", "fingerprint", conn.Fingerprint())
 	}
 	s.cfg.Status.RefusedInputs = ""
-	s.set(metav1.ConditionFalse, bootstrapv1.InstallingReason, "The machine is installing")
+	s.set(metav1.ConditionFalse, bootstrapv1.InstallRunningReason, "The machine is installing")
 	if err := s.checkpoint(ctx); err != nil {
 		return ctrl.Result{}, err
+	}
+	// The control plane steps no rotation while the checkpoint reports the install running. The
+	// fence, written after the checkpoint and only while the Secret is still at the version the
+	// secrets were read at, moves the Secret on: a rotation Step that listed the Machines before
+	// the checkpoint then fails with a conflict before it saves, and one that lists them after
+	// sees the install. A fence that finds the secrets changed installs nothing, and the next pass
+	// builds the install again from the secrets of then.
+	fenced, err := secrets.FenceInstall(ctx, r.Client, client.ObjectKeyFromObject(s.cluster), version, s.cfg.Name, time.Now())
+	switch {
+	case err != nil:
+		return ctrl.Result{}, err
+	case !fenced:
+		log.Info("The cluster's secrets changed since they were read; installing again with them")
+		s.set(metav1.ConditionFalse, bootstrapv1.InstallingReason, "The cluster's secrets changed since they were read; installing again with them")
+		return ctrl.Result{RequeueAfter: requeueNow}, nil
 	}
 
 	timeout := r.InstallTimeout
@@ -450,7 +469,7 @@ func (r *ChalkosConfigReconciler) install(ctx context.Context, s *scope, addr st
 	case sdk.InstalledAndReboots(err):
 		// The machine accepted an install already and reboots into it.
 		s.cfg.Status.LastInstallTime = ptr.To(metav1.Now())
-		s.set(metav1.ConditionFalse, bootstrapv1.InstallingReason, "The machine is installed and reboots")
+		s.set(metav1.ConditionFalse, bootstrapv1.InstallRunningReason, "The machine is installed and reboots")
 		return ctrl.Result{RequeueAfter: machineutil.RetryAfter}, nil
 	case err != nil:
 		s.set(metav1.ConditionFalse, bootstrapv1.InstallingReason, fmt.Sprintf("The install failed: %v", err))
@@ -488,7 +507,12 @@ func (r *ChalkosConfigReconciler) verify(ctx context.Context, s *scope, addr str
 		s.set(metav1.ConditionFalse, bootstrapv1.FellBackToMaintenanceReason, "The installed machine answers in maintenance mode")
 		return ctrl.Result{}, nil
 	case errors.Is(err, sdk.ErrNotInstalled):
-		s.set(metav1.ConditionFalse, bootstrapv1.InstallingReason, "The machine does not answer as its node yet")
+		s.set(metav1.ConditionFalse, bootstrapv1.InstallRunningReason, "The machine does not answer as its node yet")
+		return ctrl.Result{RequeueAfter: machineutil.RetryAfter}, nil
+	}
+	if !wasInstalled {
+		// A machine that accepted its install does not answer while it reboots into it.
+		s.set(metav1.ConditionFalse, bootstrapv1.InstallRunningReason, err.Error())
 		return ctrl.Result{RequeueAfter: machineutil.RetryAfter}, nil
 	}
 	unreachable(metav1.ConditionFalse, bootstrapv1.NodeUnreachableReason, err.Error())

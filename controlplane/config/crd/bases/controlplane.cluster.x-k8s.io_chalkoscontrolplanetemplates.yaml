@@ -258,6 +258,23 @@ spec:
                                 type: object
                             type: object
                         type: object
+                      rotationPolicy:
+                        description: |-
+                          RotationPolicy starts rotations of the CAs before they expire, as ChalkosControlPlaneSpec's
+                          does. The template has no rotations: those are operations on one cluster.
+                        minProperties: 1
+                        properties:
+                          rotateBeforeSeconds:
+                            description: |-
+                              RotateBeforeSeconds starts a rotation of a CA once it expires within this many seconds, with
+                              proceed finish: it skips the pauses in which the operator acts on the new values. Unset, no
+                              rotation starts by itself. It must lie between a day and three years, less than the node CA's
+                              five years of validity, so a CA a rotation just made is never due at once.
+                            format: int32
+                            maximum: 94608000
+                            minimum: 86400
+                            type: integer
+                        type: object
                     type: object
                 type: object
             required:

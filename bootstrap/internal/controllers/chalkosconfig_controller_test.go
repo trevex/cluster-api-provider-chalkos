@@ -47,6 +47,7 @@ import (
 	nodev1 "github.com/trevex/chalkos/pkg/api/node/v1"
 	"github.com/trevex/chalkos/pkg/chalkd/layers/kubernetes/kubernetestest"
 	"github.com/trevex/chalkos/pkg/check"
+	"github.com/trevex/chalkos/pkg/clustersecrets"
 	"github.com/trevex/chalkos/pkg/config"
 	"github.com/trevex/chalkos/pkg/ociimage"
 	"github.com/trevex/chalkos/pkg/sdk"
@@ -372,7 +373,7 @@ func TestInstallsAControlPlane(t *testing.T) {
 		t.Error("a machine rebooting into its install is not reconciled again")
 	}
 	e.wantInstalls(addr, 1)
-	wantReason(t, e.config("cp-1"), metav1.ConditionFalse, bootstrapv1.InstallingReason)
+	wantReason(t, e.config("cp-1"), metav1.ConditionFalse, bootstrapv1.InstallRunningReason)
 }
 
 // staleClient returns the ChalkosConfig as it was before, as a cache that has not seen the last
@@ -405,6 +406,70 @@ func TestStaleCacheDoesNotInstallAgain(t *testing.T) {
 	e.wantInstalls(addr, 1)
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+// changingSecrets reads with its Reader and, once it read the cluster's secrets, changes them
+// with change, as a rotation step of the control plane that saves between two reads does.
+type changingSecrets struct {
+	client.Reader
+	change  func()
+	changed bool
+}
+
+func (c *changingSecrets) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	err := c.Reader.Get(ctx, key, obj, opts...)
+	if _, ok := obj.(*corev1.Secret); ok && err == nil && key.Name == secrets.Name(clusterName) && !c.changed {
+		c.changed = true
+		c.change()
+	}
+	return err
+}
+
+// A machine is not installed from secrets that a rotation changed after the reconcile read them:
+// the pass installs nothing and the next, at once, installs with the secrets as they are now, after
+// it fenced the secrets Secret with the ChalkosConfig's name.
+func TestInstallsWithTheSecretsOfNow(t *testing.T) {
+	e := newEnv(t, false, kubernetestest.Image)
+	e.machine("cp-1", true, addr)
+	e.fake.Set(addr, nodetest.Node{Fingerprint: fingerprint})
+	key := client.ObjectKey{Namespace: e.ns, Name: secrets.Name(clusterName)}
+	e.r.APIReader = &changingSecrets{Reader: testClient, change: func() {
+		var secret corev1.Secret
+		if err := testClient.Get(e.ctx, key, &secret); err != nil {
+			t.Fatal(err)
+		}
+		s, err := clustersecrets.ReadJSON(secret.Data[secrets.Key])
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.BeginRotation(clustersecrets.RotateNodeCA, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+		if secret.Data[secrets.Key], err = s.Encode(); err != nil {
+			t.Fatal(err)
+		}
+		if err := testClient.Update(e.ctx, &secret); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	if res := e.mustReconcile("cp-1"); res.RequeueAfter != requeueNow {
+		t.Errorf("requeue after %s once the secrets moved, want at once", res.RequeueAfter)
+	}
+	e.wantInstalls(addr, 0)
+	wantReason(t, e.config("cp-1"), metav1.ConditionFalse, bootstrapv1.InstallingReason)
+	e.mustReconcile("cp-1")
+	e.wantInstalls(addr, 1)
+	wantReason(t, e.config("cp-1"), metav1.ConditionFalse, bootstrapv1.InstallRunningReason)
+	if rot := e.installs(addr)[0].Secrets.Rotation; rot == nil || rot.Kind != clustersecrets.RotateNodeCA {
+		t.Errorf("installed with the rotation %v, want the node CA's begun since the first read", rot)
+	}
+	var secret corev1.Secret
+	if err := testClient.Get(e.ctx, key, &secret); err != nil {
+		t.Fatal(err)
+	}
+	if v := secret.Annotations[secrets.InstallAnnotation]; !strings.HasPrefix(v, "cp-1@") {
+		t.Errorf("the install fenced the secrets Secret with %q, want cp-1@<time>", v)
 	}
 }
 
@@ -637,7 +702,7 @@ func TestRebootingMachineIsWaitedFor(t *testing.T) {
 		t.Error("a rebooting machine is not reconciled again")
 	}
 	c := e.config("w-1")
-	wantReason(t, c, metav1.ConditionFalse, bootstrapv1.InstallingReason)
+	wantReason(t, c, metav1.ConditionFalse, bootstrapv1.InstallRunningReason)
 	if c.Status.LastInstallTime == nil {
 		t.Error("no install time")
 	}

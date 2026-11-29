@@ -19,11 +19,11 @@ limitations under the License.
 // Package e2e runs the lab's scenario against the KubeVirt lab: it creates the workload cluster
 // lab of one control plane and one worker, checks that its nodes join and that the providers
 // report them installed, scales the workers to two and back to one, checks that the removed
-// worker's node is revoked and its Node gone, and deletes the cluster again. With the tag e2e_ha,
-// it scales the control plane to three, remediates a control plane whose VM stops, rolls it twice
-// and scales it back to one instead, and checks etcd's members and the removed control planes'
-// revocation. The lab must run already, with the providers built from the checkout or the released
-// ones, as after
+// worker's node is revoked and its Node gone, rotates the Kubernetes CAs while a worker joins, and
+// deletes the cluster again. With the tag e2e_ha, it scales the control plane to three, rotates the
+// OS CA with a pause, remediates a control plane whose VM stops, rolls it twice and scales it back
+// to one instead, and checks etcd's members and the removed control planes' revocation. The lab
+// must run already, with the providers built from the checkout or the released ones, as after
 //
 //	just -f lab/justfile create kubevirt providers-local
 //	just -f lab/justfile create kubevirt providers

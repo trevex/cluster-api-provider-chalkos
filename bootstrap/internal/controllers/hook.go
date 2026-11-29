@@ -173,7 +173,7 @@ func (r *ChalkosConfigReconciler) revokeWorker(ctx context.Context, s *scope, cp
 			// The message leaves out the prune, which only some passes make, so that it stays the
 			// same.
 			return "", nil, bootstrapv1.RevokedListFullReason, fmt.Sprintf(
-				"%s; PruneRevoked made too little room; the Machine waits until there is room: rotate the cluster's CAs with chalkctl rotate os-ca and chalkctl rotate kubernetes-ca, "+
+				"%s; PruneRevoked made too little room; the Machine waits until there is room: rotate the cluster's CAs with entries of the kinds os-ca and kubernetes-ca in the ChalkosControlPlane's spec.rotations, "+
 					"after which PruneRevoked drops the nodes revoked before them, or remove the annotation %s to delete the Machine without revoking its node",
 				node.ConditionError(err), machineutil.HookAnnotation)
 		case !node.TryNextControlPlane(err):
