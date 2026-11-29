@@ -611,8 +611,11 @@ waits for the cluster's token lifetime after its switch, plus a minute for clock
 `serviceAccount.maxTokenExpirationSeconds` of the Cluster document in `spec.files`, one hour by
 default. Since chalkos v0.14.0, the API server issues no token that lives longer and runs with
 `--service-account-extend-token-expiration=false`, so every token the old key signed has expired
-by then. An API server of an older release extended the tokens of projected volumes to a year: for
-the first rotation of the service-account key after an upgrade from such a release, wait until the
+by then. The finish reads the lifetime from `spec.files` as it is when the finish runs, so change
+it before or after a rotation of the service-account key, not during one: tokens issued under a
+higher lifetime stay valid up to it, and a lowered value would end the wait before they expire.
+An API server of an older release extended the tokens of projected volumes to a year: for the
+first rotation of the service-account key after an upgrade from such a release, wait until the
 pods have renewed those tokens before raising `proceed` to `finish`. The encryption key's finish
 waits until etcd holds no object encrypted with the old key.
 
