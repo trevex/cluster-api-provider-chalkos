@@ -52,6 +52,7 @@ import (
 
 	kubernetesv1 "github.com/trevex/chalkos/pkg/api/kubernetes/v1"
 	nodev1 "github.com/trevex/chalkos/pkg/api/node/v1"
+	sdkkubernetes "github.com/trevex/chalkos/pkg/sdk/layers/kubernetes"
 
 	bootstrapv1 "github.com/trevex/cluster-api-provider-chalkos/bootstrap/api/v1alpha1"
 	controlplanev1 "github.com/trevex/cluster-api-provider-chalkos/controlplane/api/v1alpha1"
@@ -220,13 +221,19 @@ func (e *env) wantMachines(n int) []clusterv1.Machine {
 }
 
 // provision gives the Machine, as it is now, the InternalIP addr, marks its ChalkosConfig Ready and
-// installed, and serves the machine at addr installed as its node, in the phase.
+// installed, and serves the machine at addr installed as its node, in the phase, with healthy
+// static pods once bootstrapped.
 func (e *env) provision(m clusterv1.Machine, addr string, phase kubernetesv1.Phase) {
 	e.t.Helper()
 	if err := testClient.Get(e.t.Context(), client.ObjectKeyFromObject(&m), &m); err != nil {
 		e.t.Fatal(err)
 	}
 	m.Status.Addresses = clusterv1.MachineAddresses{{Type: clusterv1.MachineInternalIP, Address: addr}}
+	// A bootstrapped node registered with the cluster, so Cluster API's Machine controller set the
+	// nodeRef.
+	if phase == kubernetesv1.Phase_PHASE_BOOTSTRAPPED {
+		m.Status.NodeRef = clusterv1.MachineNodeReference{Name: m.Name}
+	}
 	if err := testClient.Status().Update(e.t.Context(), &m); err != nil {
 		e.t.Fatal(err)
 	}
@@ -239,14 +246,49 @@ func (e *env) provision(m clusterv1.Machine, addr string, phase kubernetesv1.Pha
 	if err := testClient.Status().Update(e.t.Context(), &cfg); err != nil {
 		e.t.Fatal(err)
 	}
-	e.fake.Set(addr, nodetest.Node{Name: m.Name, Status: &kubernetesv1.StatusResponse{Phase: phase}})
+	e.fake.Set(addr, nodetest.Node{Name: m.Name, Status: nodeStatusOf(phase, false)})
+}
+
+// setNodeRef gives the Machine name the nodeRef of its node, as Cluster API's Machine controller
+// sets it once the node registered, or, without set, takes it away.
+func (e *env) setNodeRef(name string, set bool) {
+	e.t.Helper()
+	m := e.machine(name)
+	m.Status.NodeRef = clusterv1.MachineNodeReference{}
+	if set {
+		m.Status.NodeRef.Name = name
+	}
+	if err := testClient.Status().Update(e.t.Context(), m); err != nil {
+		e.t.Fatal(err)
+	}
 }
 
 // setStatus sets the Kubernetes status of the machine at addr.
 func (e *env) setStatus(addr string, phase kubernetesv1.Phase, addonsApplied bool) {
 	e.fake.Update(addr, func(n *nodetest.Node) {
-		n.Status = &kubernetesv1.StatusResponse{Phase: phase, AddonsApplied: addonsApplied}
+		n.Status = nodeStatusOf(phase, addonsApplied)
 	})
+}
+
+// currentPods are the static pods of a node whose control plane runs its config's images and is
+// Ready.
+func currentPods() []*kubernetesv1.ControlPlanePod {
+	return []*kubernetesv1.ControlPlanePod{
+		{Name: sdkkubernetes.APIServer, Image: "registry.k8s.io/kube-apiserver:" + version, Ready: true},
+		{Name: sdkkubernetes.ControllerManager, Image: "registry.k8s.io/kube-controller-manager:" + version, Ready: true},
+		{Name: sdkkubernetes.Scheduler, Image: "registry.k8s.io/kube-scheduler:" + version, Ready: true},
+		{Name: sdkkubernetes.Etcd, Image: "registry.k8s.io/etcd:3.7.0-0", Ready: true},
+	}
+}
+
+// nodeStatusOf is a node's Kubernetes status in the phase; a bootstrapped node reports healthy
+// static pods, as one whose control plane runs.
+func nodeStatusOf(phase kubernetesv1.Phase, addonsApplied bool) *kubernetesv1.StatusResponse {
+	st := &kubernetesv1.StatusResponse{Phase: phase, AddonsApplied: addonsApplied}
+	if phase == kubernetesv1.Phase_PHASE_BOOTSTRAPPED {
+		st.ControlPlaneStaticPods = currentPods()
+	}
+	return st
 }
 
 // bootstrapsTo makes a bootstrap of the machine at addr bootstrap it and apply the add-ons.
@@ -276,6 +318,7 @@ func (e *env) initialize(addr string) clusterv1.Machine {
 	if !ptr.Deref(e.cp().Status.Initialization.ControlPlaneInitialized, false) {
 		e.t.Fatal("the control plane is not initialized")
 	}
+	e.setNodeRef(m.Name, true)
 	return m
 }
 

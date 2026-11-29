@@ -33,6 +33,12 @@ What works:
   A change of a field that every node of the cluster holds alike, such as the Cluster's domain,
   or a version change of more than one Kubernetes minor is refused before any Machine is created.
 - Workers that wait for the control plane's upgrade when their version is of a newer minor.
+- Remediating the control-plane Machines that a MachineHealthCheck marks unhealthy, one at a
+  time, as Cluster API's own control plane does, and the health conditions such a check watches,
+  as [Remediating control planes](#remediating-control-planes) describes. etcd members that no
+  Machine owns are removed. A MachineHealthCheck remediates the workers of a MachineDeployment as
+  usual: their MachineSet deletes the unhealthy Machine, whose hook revokes its node, and creates
+  a new one.
 - Replacing the only Machine of a one-replica control plane by deleting it: the replacement
   joins etcd before the old Machine leaves it.
 - Deleting a cluster: the control plane waits until the cluster's worker Machines and
@@ -45,18 +51,15 @@ What does not work yet:
 - Rolling the workers when the ChalkosControlPlane's files change. Workers keep the cluster-wide
   documents they were installed with; change the MachineDeployment's template, or set its
   `spec.rollout.after`, to replace them.
-- Remediation of control-plane Machines by a MachineHealthCheck. Cluster API leaves an unhealthy
-  Machine to its owner, and marks it with `OwnerRemediated` set to `False`; the
-  ChalkosControlPlane does not act on that, so the Machine stays. Delete the Machine to replace it.
-  A MachineHealthCheck remediates the workers of a MachineDeployment as usual: their MachineSet
-  deletes the unhealthy Machine, whose hook revokes its node, and creates a new one.
+- etcd's alarms, such as `NOSPACE`: chalkd does not report them, so `EtcdMemberHealthy` says
+  only whether the member answers.
 - Rotation of the cluster's CAs and keys. The kubeconfig Secret's client certificate is the only
   credential the providers renew.
 
 The end-to-end test covers one control plane and one worker on KubeVirt through
 [CAPK](https://github.com/kubernetes-sigs/cluster-api-provider-kubevirt), with the workers scaled
-to two and back to one; `make e2e-ha` scales the control plane to three, rolls it twice and
-scales it back to one, as
+to two and back to one; `make e2e-ha` scales the control plane to three, remediates a control
+plane whose VM stops, rolls it twice and scales it back to one, as
 [End-to-end test](#end-to-end-test) describes. Other infrastructure providers, ClusterClass
 topologies and worker rollouts are untested. An infrastructure provider must report each
 Machine's `providerID` and an `InternalIP` address that the managers can reach: the providers
@@ -359,6 +362,173 @@ Installed workers keep the documents they were installed with, and the providers
 them. A change of the ChalkosControlPlane's files does not roll the workers; change the
 MachineDeployment's template, or set its `spec.rollout.after`, to replace them.
 
+## Remediating control planes
+
+A MachineHealthCheck that selects the control-plane Machines leaves a Machine that fails its
+checks to the ChalkosControlPlane: it sets the Machine's `HealthCheckSucceeded` and
+`OwnerRemediated` to `False`. The control plane then replaces the Machine as Cluster API's own
+control plane does. It deletes the Machine, and the pre-terminate hook takes the node out of etcd
+and revokes it, through a healthy peer when the node does not answer. Once the member is gone, the
+control plane creates the replacement.
+
+When the Machine's member leads etcd, chalkd first hands the leadership to the control plane that
+Cluster API's own control plane would pick. The candidates are the other Machines that are not
+being deleted and have a Node. The control plane ranks them in this order: `EtcdMemberHealthy`
+is `True`, then `HealthCheckSucceeded` is `True`, then `UpToDate` is `True`, then the newest.
+Without a candidate, or when the one named is no healthy voter, chalkd picks the first healthy
+voter by name. The hand-off is best effort: a removal goes on when it fails.
+
+This MachineHealthCheck remediates a control plane whose Node stops reporting, or whose etcd
+member is not healthy, for five minutes:
+
+```yaml
+apiVersion: cluster.x-k8s.io/v1beta2
+kind: MachineHealthCheck
+metadata:
+  name: lab-control-plane
+  namespace: default
+spec:
+  clusterName: lab
+  selector:
+    matchLabels:
+      cluster.x-k8s.io/control-plane-name: lab
+  checks:
+    nodeStartupTimeoutSeconds: 1800
+    unhealthyNodeConditions:
+    - type: Ready
+      status: Unknown
+      timeoutSeconds: 900
+    unhealthyMachineConditions:
+    - type: EtcdMemberHealthy
+      status: "False"
+      timeoutSeconds: 600
+```
+
+Keep `nodeStartupTimeoutSeconds` and the timeout of `EtcdMemberHealthy` longer than a Machine takes
+to install and join: a new Machine's `EtcdMemberHealthy` is `False` from its install until its
+member is a voter, and a shorter timeout remediates new Machines before they join.
+
+### Which Machine goes, and when
+
+The control plane remediates one Machine at a time. Among the Machines left to it, it picks one
+with the annotation `cluster.x-k8s.io/remediate-machine` first. Next comes one without a Node,
+then one whose `EtcdMemberHealthy`, `EtcdPodHealthy`, `APIServerPodHealthy`,
+`ControllerManagerPodHealthy` or `SchedulerPodHealthy` is not `True`, compared in that order.
+Among equals, the oldest goes first. The Machine's `OwnerRemediated` condition says why it waits:
+
+| Reason | Meaning |
+| --- | --- |
+| `RemediationDeferred` | Another remediation waits for its replacement, a Machine is being deleted or joins, etcd's members cannot be listed, or `retryPeriodSeconds` has not passed. Or no replacement can be made: a guard holds (`VersionSkew`, `FixedFieldChanged`, `InvalidFiles`), or the image refuses the replacement's documents. The message says which. |
+| `CannotBeRemediated` | The control plane has one Machine, no other Machine has healthy kube-apiserver, kube-controller-manager, kube-scheduler and etcd pods, removing the Machine would leave etcd without a healthy quorum, or `maxRetry` is reached. |
+| `MachineDeleting` | The control plane deleted the Machine to replace it. |
+| `InternalError` | The deletion failed; the manager's log has the error. |
+
+The control plane never remediates the only Machine of an initialized control plane, since its
+replacement would have no etcd to join: scale it to three replicas. Before the control plane is
+initialized, a single Machine that does not come up is replaced without the checks of the other
+Machines and of etcd, since it holds no cluster yet. With more Machines, every check applies, as
+they may hold etcd's data.
+
+A Machine that the MachineHealthCheck finds healthy again (`HealthCheckSucceeded` `True`) loses
+its `OwnerRemediated` condition. The ChalkosControlPlane's `Remediating` condition is `True`
+with the reason `Remediating` while it has Machines to remediate, and its message sums up their
+`OwnerRemediated`. Otherwise it is `False` with the reason `NotRemediating`, and the message names
+the unhealthy Machines left to someone else.
+
+### Retries
+
+`spec.remediation` limits retries:
+
+```yaml
+spec:
+  remediation:
+    maxRetry: 3
+    retryPeriodSeconds: 600
+    minHealthyPeriodSeconds: 3600
+```
+
+The control plane records a remediation in the annotation
+`controlplane.cluster.x-k8s.io/remediation-in-progress` on the ChalkosControlPlane until the
+replacement exists. The replacement then carries the record in
+`controlplane.cluster.x-k8s.io/remediation-for`. Both hold the remediated Machine, the time and
+the retry count, as JSON. When the replacement turns unhealthy within `minHealthyPeriodSeconds`
+(an hour by default) of that remediation, its remediation counts as a retry. A retry waits
+`retryPeriodSeconds` (no wait by default) after the last remediation, and stops at `maxRetry` (no
+limit by default). A Machine at the limit is remediated once it turns unhealthy later than
+`minHealthyPeriodSeconds` after the last remediation. A Machine that is not up to date starts a
+new sequence, as does one whose record cannot be read. `status.lastRemediation` shows the last
+remediation's Machine, time and retry count: the one in progress, or else the latest that a
+Machine records.
+
+### Health conditions
+
+The control plane sets these conditions on each control-plane Machine, under the names Cluster
+API's own control plane uses, so a MachineHealthCheck written for it works unchanged:
+
+| Condition | From | Reasons |
+| --- | --- | --- |
+| `EtcdMemberHealthy` | etcd's members, as the first control plane that answers lists them | `Healthy`; `NotHealthy`: no member, a learner, or a member that does not answer; `InspectionFailed`: the Machine is not installed, or no control plane lists the members; `Deleting` |
+| `APIServerPodHealthy`, `ControllerManagerPodHealthy`, `SchedulerPodHealthy`, `EtcdPodHealthy` | the node's static pods, as chalkd reports them | `Running`: the pod is Ready; `Provisioning`: the pod is not Ready, or the node has not bootstrapped or joined the cluster; `DoesNotExist`: no mirror pod; `InspectionFailed`: the Machine is not installed, the node does not answer, its Node's `Ready` is `Unknown`, or it reports no such pod; `Deleting` |
+
+A Ready pod reads as `Running` even while it runs another image than the node's config names, as
+with Cluster API's own control plane; a roll replaces such a Machine. A Machine being deleted
+reports `False` with the reason `Deleting` on all five. Before the control plane is initialized,
+all five are `Unknown`.
+
+The control plane reads the health on every pass, and once a minute when nothing else reconciles
+it. Each read of a node's status, and each listing of etcd's members through a node, gives up
+after 15 seconds, so a node that does not answer delays a pass by that much at most.
+
+Each control-plane Machine carries these five conditions as `spec.readinessGates`, so its `Ready`
+condition includes them, as with Cluster API's own control plane. A new Machine has the gates from
+the start. A Machine made before the control plane set them gets each gate once the control plane
+has inspected its condition, that is, once the condition is set with a reason other than
+`InspectionFailed`, so its `Ready` does not turn `False` for a condition that is not reported.
+A gate, once added, stays.
+
+This release expects its control-plane nodes to run chalkos v0.12.0 images or newer. chalkd on
+older images reports no static pods, so the four pod conditions of their Machines stay `Unknown`
+with the reason `InspectionFailed` and `ControlPlaneComponentsHealthy` is not `True`. Until those
+Machines are rolled to a newer `spec.image`:
+
+- An existing Machine on an older image keeps its `Ready`, since it gets no gate for a pod
+  condition that was never inspected. It does get the `EtcdMemberHealthy` gate.
+- A new Machine on an older image has all five gates from the start, so it never turns `Ready`.
+- No other Machine counts as having healthy control-plane components, so remediation refuses with
+  `CannotBeRemediated`.
+
+The ChalkosControlPlane sums them up in two conditions:
+
+- `EtcdClusterHealthy` sums up the Machines' `EtcdMemberHealthy`. It is also `False` while etcd
+  has a member whose name is no Machine's, a member without a name included.
+- `ControlPlaneComponentsHealthy` sums up the four pod conditions.
+
+Both follow Cluster API's own control plane. A `False` condition on any Machine, a Machine being
+deleted or a joining learner included, makes them `False`. An `Unknown` one makes them `Unknown`
+once the Machine has a provider ID. The message groups the Machines by what their conditions say.
+The reasons are `Healthy`, `NotHealthy` and `HealthUnknown`, and `InspectionFailed` before the
+control plane is initialized or while the Cluster has no `controlPlaneEndpoint`.
+
+Three of Cluster API's own health checks have no counterpart:
+
+- etcd's alarms, such as `NOSPACE`: chalkd does not report them, so `EtcdMemberHealthy` says only
+  whether the member answers.
+- `NodeKubeadmLabelsAndTaintsSet`: chalkos does not use kubeadm, and the control plane does not
+  set this condition.
+- The reason `Failed` of the pod conditions: chalkd reports whether a pod is Ready, not whether it
+  failed, so a pod that crashes reads as `Provisioning`.
+
+### etcd members without a Machine
+
+The control plane removes an etcd member that no Machine owns: one whose name is no Machine's and
+whose peer URL is none of a Machine's address. Such a member is left behind when someone removes a
+hook by hand or a node is lost. A node joined to etcd by hand, outside Cluster API, is such a
+member too, and is removed. The control plane removes it through a healthy control plane once it
+is initialized, every Machine has joined, no Machine is being created or deleted, and the members
+left are one healthy voter per Machine and a quorum of etcd's members. It removes one member per
+pass and records the event `EtcdMemberRemoved`. It never removes a member without a name, which
+is a learner that has not started and may belong to a Machine that joins.
+
 ## Install
 
 Each release publishes both managers' images to the GitHub Container Registry, as
@@ -575,20 +745,29 @@ just -f lab/justfile destroy
 A run that stops early still deletes the cluster, after it logged the cluster's state on failure.
 `E2E_KEEP=1 make e2e` keeps the cluster of such a run to look at.
 
-`make e2e-ha` tests control-plane scaling and rolls on the same lab. It creates the cluster `lab`,
-scales the ChalkosControlPlane to three replicas and waits until all four nodes are Ready and etcd
-lists three healthy voting members. It changes the Cluster document's domain and checks that the
-control plane refuses the change with `FixedFieldChanged` against the released image's schema and
-creates no Machine, then reverts it. It scales the workers to zero and sets `spec.rollout.after`
-twice, first with `maxSurge: 1` and then with `maxSurge: 0`. Each roll must replace the three
-control planes oldest first, with never more than four Machines, or three with `maxSurge: 0`, and
-at least two healthy etcd voters. It then scales the control plane back to one and checks that the
-provider removes the oldest control plane first and then the next one. For each removed control
-plane, the test checks that its Node is gone and that a remaining control plane lists it among the
-revoked nodes. Last, it checks that etcd has one member and that the remaining Node carries
-`node-role.kubernetes.io/control-plane`. At its peak, while a roll surges, the test runs four
-control planes of 3 GiB, about 12 GiB for the VMs and 14 GiB with the lab, so pull requests do not
-run it; the nightly run does.
+`make e2e-ha` tests control-plane scaling, remediation and rolls on the same lab. It creates the
+cluster `lab`, scales the ChalkosControlPlane to three replicas and waits until all four nodes are
+Ready and etcd lists three healthy voting members. It changes the Cluster document's domain and
+checks that the control plane refuses the change with `FixedFieldChanged` against the released
+image's schema and creates no Machine, then reverts it.
+
+It scales the workers to zero, applies a MachineHealthCheck that watches `EtcdMemberHealthy`, and
+stops the VM of the oldest control plane by setting its `runStrategy` to `Halted`. It then waits
+until `EtcdMemberHealthy` turns `False` on that Machine and the control plane deletes it. etcd
+must lose the Machine's member, which only a peer can remove while the node is down. Its Node must
+be gone and revoked, and a replacement must join that records the remediation, carries the
+readiness gates and reports all five health conditions `True`. The test deletes the
+MachineHealthCheck before the rolls.
+
+It then sets `spec.rollout.after` twice, first with `maxSurge: 1` and then with `maxSurge: 0`.
+Each roll must replace the three control planes oldest first, with never more than four Machines,
+or three with `maxSurge: 0`, and at least two healthy etcd voters. It then scales the control
+plane back to one and checks that the provider removes the oldest control plane first and then the
+next one. For each removed control plane, the test checks that its Node is gone and that a
+remaining control plane lists it among the revoked nodes. Last, it checks that etcd has one member
+and that the remaining Node carries `node-role.kubernetes.io/control-plane`. At its peak, while a
+roll surges, the test runs four control planes of 3 GiB, about 12 GiB for the VMs and 14 GiB with
+the lab, so pull requests do not run it; the nightly run does.
 
 CI runs `make e2e` for a pull request with the label `e2e`, and `make e2e` and `make e2e-ha`
 every night on `main`, each on a runner of its own. A failed run uploads the test's output, the

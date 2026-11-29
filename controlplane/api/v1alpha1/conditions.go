@@ -200,3 +200,159 @@ const (
 	// NotRollingOutReason documents a ChalkosControlPlane whose Machines are all up to date.
 	NotRollingOutReason = clusterv1.NotRollingOutReason
 )
+
+// RemediatingCondition reports whether the control plane remediates Machines: true while a
+// MachineHealthCheck marked one unhealthy and left it to the control plane, with HealthCheckSucceeded
+// and OwnerRemediated False, aggregating those Machines' OwnerRemediated conditions.
+const RemediatingCondition = clusterv1.RemediatingCondition
+
+// Reasons for the Remediating condition.
+const (
+	// RemediatingReason documents a ChalkosControlPlane with Machines to remediate.
+	RemediatingReason = clusterv1.RemediatingReason
+
+	// NotRemediatingReason documents a ChalkosControlPlane without Machines to remediate; the
+	// message names unhealthy Machines a MachineHealthCheck did not leave to it.
+	NotRemediatingReason = clusterv1.NotRemediatingReason
+
+	// RemediatingInternalErrorReason documents a Remediating condition that could not be computed.
+	RemediatingInternalErrorReason = clusterv1.InternalErrorReason
+)
+
+// Reasons of a control-plane Machine's OwnerRemediated condition, which a MachineHealthCheck
+// creates and the control plane sets while it remediates the Machine. They are the reasons Cluster
+// API's own control plane uses.
+const (
+	// MachineCannotBeRemediatedReason documents a Machine the control plane may not remediate now
+	// and that needs a change to be remediated: a control plane of one Machine, one with no other
+	// Machine whose control-plane components are healthy, one whose removal loses etcd's quorum, or
+	// maxRetry reached.
+	MachineCannotBeRemediatedReason = "CannotBeRemediated"
+
+	// MachineRemediationDeferredReason documents a Machine whose remediation waits: for another
+	// remediation, a Machine's deletion or join, etcd's members while they cannot be listed,
+	// retryPeriodSeconds, a guard that keeps any replacement from being created, or the image's
+	// check of the replacement's documents.
+	MachineRemediationDeferredReason = "RemediationDeferred"
+
+	// MachineRemediationMachineDeletingReason documents a Machine the control plane deleted to
+	// replace it.
+	MachineRemediationMachineDeletingReason = "MachineDeleting"
+
+	// MachineRemediationInternalErrorReason documents a Machine whose deletion failed.
+	MachineRemediationInternalErrorReason = clusterv1.InternalErrorReason
+)
+
+// The health conditions of a control-plane Machine, under the names Cluster API's own control
+// plane gives them, so that a MachineHealthCheck's unhealthyMachineConditions work alike.
+const (
+	// MachineEtcdMemberHealthyCondition reports whether the Machine's etcd member is a healthy
+	// voter, as a control plane lists etcd's members.
+	MachineEtcdMemberHealthyCondition = "EtcdMemberHealthy"
+
+	// MachineAPIServerPodHealthyCondition reports whether the Machine's kube-apiserver pod is
+	// Ready, as chalkd reports it.
+	MachineAPIServerPodHealthyCondition = "APIServerPodHealthy"
+
+	// MachineControllerManagerPodHealthyCondition reports the same of kube-controller-manager.
+	MachineControllerManagerPodHealthyCondition = "ControllerManagerPodHealthy"
+
+	// MachineSchedulerPodHealthyCondition reports the same of kube-scheduler.
+	MachineSchedulerPodHealthyCondition = "SchedulerPodHealthy"
+
+	// MachineEtcdPodHealthyCondition reports the same of etcd.
+	MachineEtcdPodHealthyCondition = "EtcdPodHealthy"
+)
+
+// MachineReadinessGates are the conditions every control-plane Machine's Ready waits for, as
+// Cluster API's own control plane sets them with an etcd it manages. A Machine made without
+// them gets each once its condition is inspected, as addReadinessGates in the controller tells.
+var MachineReadinessGates = []clusterv1.MachineReadinessGate{
+	{ConditionType: MachineAPIServerPodHealthyCondition},
+	{ConditionType: MachineControllerManagerPodHealthyCondition},
+	{ConditionType: MachineSchedulerPodHealthyCondition},
+	{ConditionType: MachineEtcdPodHealthyCondition},
+	{ConditionType: MachineEtcdMemberHealthyCondition},
+}
+
+// Reasons for the EtcdMemberHealthy condition.
+const (
+	// MachineEtcdMemberHealthyReason documents a Machine whose member is a healthy voter.
+	MachineEtcdMemberHealthyReason = "Healthy"
+
+	// MachineEtcdMemberNotHealthyReason documents a Machine without a member, with a learner, or
+	// whose member does not answer.
+	MachineEtcdMemberNotHealthyReason = "NotHealthy"
+
+	// MachineEtcdMemberInspectionFailedReason documents a Machine whose member could not be told:
+	// it is not installed, or no control plane lists etcd's members.
+	MachineEtcdMemberInspectionFailedReason = clusterv1.InspectionFailedReason
+
+	// MachineEtcdMemberDeletingReason documents a Machine being deleted.
+	MachineEtcdMemberDeletingReason = "Deleting"
+)
+
+// Reasons for the APIServerPodHealthy, ControllerManagerPodHealthy, SchedulerPodHealthy and
+// EtcdPodHealthy conditions.
+const (
+	// MachinePodRunningReason documents a pod that is Ready.
+	MachinePodRunningReason = "Running"
+
+	// MachinePodProvisioningReason documents a pod that is not Ready, or a Machine whose node has
+	// not bootstrapped or joined the cluster.
+	MachinePodProvisioningReason = "Provisioning"
+
+	// MachinePodDoesNotExistReason documents a component without a mirror pod.
+	MachinePodDoesNotExistReason = "DoesNotExist"
+
+	// MachinePodInspectionFailedReason documents a pod that could not be told: the Machine is not
+	// installed, its node does not answer, or it cannot read its pods.
+	MachinePodInspectionFailedReason = clusterv1.InspectionFailedReason
+
+	// MachinePodDeletingReason documents a Machine being deleted.
+	MachinePodDeletingReason = "Deleting"
+)
+
+// EtcdClusterHealthyCondition aggregates the Machines' EtcdMemberHealthy conditions, as Cluster
+// API's own control plane does, and is False also while etcd has a member that no Machine owns.
+const EtcdClusterHealthyCondition = "EtcdClusterHealthy"
+
+// Reasons for the EtcdClusterHealthy condition.
+const (
+	// EtcdClusterHealthyReason documents a healthy etcd.
+	EtcdClusterHealthyReason = "Healthy"
+
+	// EtcdClusterNotHealthyReason documents an etcd that is not; the message lists what.
+	EtcdClusterNotHealthyReason = "NotHealthy"
+
+	// EtcdClusterHealthUnknownReason documents an etcd whose members are unknown, as while no
+	// control plane lists them.
+	EtcdClusterHealthUnknownReason = "HealthUnknown"
+
+	// EtcdClusterInspectionFailedReason documents an etcd that cannot be inspected yet: the Cluster
+	// has no controlPlaneEndpoint or the control plane is not initialized.
+	EtcdClusterInspectionFailedReason = clusterv1.InspectionFailedReason
+)
+
+// ControlPlaneComponentsHealthyCondition aggregates the Machines' APIServerPodHealthy,
+// ControllerManagerPodHealthy, SchedulerPodHealthy and EtcdPodHealthy conditions, as Cluster API's
+// own control plane does.
+const ControlPlaneComponentsHealthyCondition = "ControlPlaneComponentsHealthy"
+
+// Reasons for the ControlPlaneComponentsHealthy condition.
+const (
+	// ControlPlaneComponentsHealthyReason documents healthy components on every Machine.
+	ControlPlaneComponentsHealthyReason = "Healthy"
+
+	// ControlPlaneComponentsNotHealthyReason documents a component that is not; the message lists
+	// the Machines and pods.
+	ControlPlaneComponentsNotHealthyReason = "NotHealthy"
+
+	// ControlPlaneComponentsHealthUnknownReason documents components whose health is unknown, as
+	// on a Machine whose node does not answer.
+	ControlPlaneComponentsHealthUnknownReason = "HealthUnknown"
+
+	// ControlPlaneComponentsInspectionFailedReason documents components that cannot be inspected
+	// yet: the Cluster has no controlPlaneEndpoint or the control plane is not initialized.
+	ControlPlaneComponentsInspectionFailedReason = clusterv1.InspectionFailedReason
+)

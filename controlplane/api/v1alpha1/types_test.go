@@ -552,3 +552,87 @@ func TestChalkosControlPlane_RolloutAfterAndObservedFiles(t *testing.T) {
 		t.Errorf("observedFiles: got %q, want %q", got.Status.ObservedFiles, observed)
 	}
 }
+
+// spec.remediation takes KCP's limits, refuses negative periods, and may be left out.
+func TestChalkosControlPlane_Remediation(t *testing.T) {
+	ctx := t.Context()
+	for _, c := range []struct {
+		name    string
+		spec    ChalkosControlPlaneRemediationSpec
+		wantErr bool
+	}{
+		{"limits", ChalkosControlPlaneRemediationSpec{MaxRetry: ptr.To[int32](3), RetryPeriodSeconds: ptr.To[int32](600), MinHealthyPeriodSeconds: ptr.To[int32](7200)}, false},
+		{"none", ChalkosControlPlaneRemediationSpec{}, false},
+		{"negative retry period", ChalkosControlPlaneRemediationSpec{RetryPeriodSeconds: ptr.To[int32](-1)}, true},
+		{"negative healthy period", ChalkosControlPlaneRemediationSpec{MinHealthyPeriodSeconds: ptr.To[int32](-1)}, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cp := &ChalkosControlPlane{
+				ObjectMeta: metav1.ObjectMeta{GenerateName: "remediation-", Namespace: "default"},
+				Spec: ChalkosControlPlaneSpec{
+					Version: "v1.33.0", Image: digestImage('e'), MachineTemplate: validMachineTemplate(), Remediation: c.spec,
+				},
+			}
+			err := testClient.Create(ctx, cp)
+			if (err != nil) != c.wantErr {
+				t.Fatalf("create: %v, want an error: %v", err, c.wantErr)
+			}
+			if err != nil {
+				return
+			}
+			got := &ChalkosControlPlane{}
+			if err := testClient.Get(ctx, client.ObjectKeyFromObject(cp), got); err != nil {
+				t.Fatal(err)
+			}
+			r := got.Spec.Remediation
+			if ptr.Deref(r.MaxRetry, -1) != ptr.Deref(c.spec.MaxRetry, -1) || ptr.Deref(r.RetryPeriodSeconds, -1) != ptr.Deref(c.spec.RetryPeriodSeconds, -1) ||
+				ptr.Deref(r.MinHealthyPeriodSeconds, -1) != ptr.Deref(c.spec.MinHealthyPeriodSeconds, -1) {
+				t.Errorf("remediation %+v, want %+v", r, c.spec)
+			}
+		})
+	}
+}
+
+// status.lastRemediation records a retry count of zero.
+func TestChalkosControlPlane_LastRemediation(t *testing.T) {
+	ctx := t.Context()
+	cp := &ChalkosControlPlane{
+		ObjectMeta: metav1.ObjectMeta{GenerateName: "last-remediation-", Namespace: "default"},
+		Spec:       ChalkosControlPlaneSpec{Version: "v1.33.0", Image: digestImage('f'), MachineTemplate: validMachineTemplate()},
+	}
+	if err := testClient.Create(ctx, cp); err != nil {
+		t.Fatal(err)
+	}
+	cp.Status.LastRemediation = LastRemediationStatus{Machine: "cp-abcde", Time: metav1.NewTime(time.Now().Truncate(time.Second)), RetryCount: ptr.To[int32](0)}
+	if err := testClient.Status().Update(ctx, cp); err != nil {
+		t.Fatal(err)
+	}
+	got := &ChalkosControlPlane{}
+	if err := testClient.Get(ctx, client.ObjectKeyFromObject(cp), got); err != nil {
+		t.Fatal(err)
+	}
+	if l := got.Status.LastRemediation; l.Machine != "cp-abcde" || l.RetryCount == nil || *l.RetryCount != 0 || l.Time.IsZero() {
+		t.Errorf("lastRemediation %+v", l)
+	}
+}
+
+// A ClusterClass's template carries spec.remediation.
+func TestChalkosControlPlaneTemplate_Remediation(t *testing.T) {
+	ctx := t.Context()
+	tpl := &ChalkosControlPlaneTemplate{
+		ObjectMeta: metav1.ObjectMeta{GenerateName: "remediation-", Namespace: "default"},
+		Spec: ChalkosControlPlaneTemplateSpec{Template: ChalkosControlPlaneTemplateResource{
+			Spec: ChalkosControlPlaneTemplateResourceSpec{Remediation: ChalkosControlPlaneRemediationSpec{MaxRetry: ptr.To[int32](2)}},
+		}},
+	}
+	if err := testClient.Create(ctx, tpl); err != nil {
+		t.Fatal(err)
+	}
+	got := &ChalkosControlPlaneTemplate{}
+	if err := testClient.Get(ctx, client.ObjectKeyFromObject(tpl), got); err != nil {
+		t.Fatal(err)
+	}
+	if ptr.Deref(got.Spec.Template.Spec.Remediation.MaxRetry, 0) != 2 {
+		t.Errorf("template remediation %+v", got.Spec.Template.Spec.Remediation)
+	}
+}

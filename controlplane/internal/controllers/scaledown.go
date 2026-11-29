@@ -122,7 +122,8 @@ type memberList struct {
 
 // listMembers lists etcd's members through the first of the control plane's Machines other than
 // except that answers, those not being deleted first, asking each node once per reconcile. why
-// says, when none answers, what each answered; empty otherwise.
+// says, when none answers, what each answered; empty otherwise. Each listing is bounded by
+// r.readTimeout, as the health conditions list them first in each pass.
 func (r *ChalkosControlPlaneReconciler) listMembers(ctx context.Context, s *scope, sec clustersecrets.Secrets, except string) (_ []*kubernetesv1.EtcdMember, why string) {
 	passCtx, cancel := context.WithTimeout(ctx, machineutil.HookPassTimeout)
 	defer cancel()
@@ -136,7 +137,7 @@ func (r *ChalkosControlPlaneReconciler) listMembers(ctx context.Context, s *scop
 			}
 			l, ok := s.memberLists[m.Name]
 			if !ok {
-				callCtx, cancel := context.WithTimeout(passCtx, machineutil.HookCallTimeout)
+				callCtx, cancel := context.WithTimeout(passCtx, r.readTimeout())
 				l.members, l.err = r.Node.EtcdMembers(callCtx, addr, sec, m.Name)
 				cancel()
 				if l.err != nil {

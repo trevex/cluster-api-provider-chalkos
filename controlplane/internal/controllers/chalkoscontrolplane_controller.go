@@ -20,6 +20,7 @@ limitations under the License.
 package controllers
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -91,6 +92,8 @@ type ChalkosControlPlaneReconciler struct {
 	Node node.Client
 	// BootstrapTimeout bounds one bootstrap call; zero is DefaultBootstrapTimeout.
 	BootstrapTimeout time.Duration
+	// readTimeoutOverride, when set, replaces the const healthTimeout, for tests.
+	readTimeoutOverride time.Duration
 	// MaxConcurrentReconciles is how many ChalkosControlPlanes are reconciled at once; zero is one.
 	MaxConcurrentReconciles int
 	// WatchFilterValue, when set, limits the controller to objects whose
@@ -183,7 +186,8 @@ func (r *ChalkosControlPlaneReconciler) Reconcile(ctx context.Context, req ctrl.
 		conditionlog.Changes(ctrl.LoggerFrom(ctx), before, cp.Status.Conditions,
 			controlplanev1.InitializedCondition, controlplanev1.AvailableCondition,
 			controlplanev1.ScalingUpCondition, controlplanev1.MachinesReadyCondition,
-			controlplanev1.ScalingDownCondition, controlplanev1.RollingOutCondition, controlplanev1.DeletingCondition)
+			controlplanev1.ScalingDownCondition, controlplanev1.RollingOutCondition, controlplanev1.RemediatingCondition, controlplanev1.EtcdClusterHealthyCondition,
+			controlplanev1.ControlPlaneComponentsHealthyCondition, controlplanev1.DeletingCondition)
 		if err := s.patch(ctx); err != nil {
 			rerr = kerrors.NewAggregate([]error{rerr, err})
 		}
@@ -235,8 +239,8 @@ type scope struct {
 	// rollWaiting is what the roll's next step waits for, for the RollingOut condition; empty
 	// when nothing.
 	rollWaiting string
-	// stepped is set once this reconcile created or deleted a Machine; no other Machine is
-	// created or deleted until the next.
+	// stepped is set once this reconcile created or deleted a Machine or removed an etcd member;
+	// no other Machine is created or deleted until the next.
 	stepped bool
 	// imageWaiting is why status.observedFiles is not recorded yet, as while the image cannot be
 	// read; empty when nothing.
@@ -262,7 +266,8 @@ func (s *scope) patch(ctx context.Context) error {
 		patch.WithOwnedConditions{Conditions: []string{
 			controlplanev1.AvailableCondition, controlplanev1.InitializedCondition,
 			controlplanev1.MachinesReadyCondition, controlplanev1.ScalingUpCondition,
-			controlplanev1.ScalingDownCondition, controlplanev1.RollingOutCondition, controlplanev1.DeletingCondition,
+			controlplanev1.ScalingDownCondition, controlplanev1.RollingOutCondition, controlplanev1.RemediatingCondition,
+			controlplanev1.EtcdClusterHealthyCondition, controlplanev1.ControlPlaneComponentsHealthyCondition, controlplanev1.DeletingCondition,
 		}},
 		patch.WithStatusObservedGeneration{})
 }
@@ -337,6 +342,7 @@ func (r *ChalkosControlPlaneReconciler) reconcile(ctx context.Context, s *scope)
 	if !s.cluster.Spec.ControlPlaneEndpoint.IsValid() {
 		// The Cluster's watch reconciles again once the endpoint is set.
 		s.notInitialized(controlplanev1.NotInitializedReason, "The Cluster has no controlPlaneEndpoint yet")
+		setAggregatesUnknown(s, waitingForEndpoint)
 		return ctrl.Result{}, nil
 	}
 	owner := metav1.OwnerReference{APIVersion: controlPlaneKind.GroupVersion().String(), Kind: controlPlaneKind.Kind, Name: s.cp.Name, UID: s.cp.UID}
@@ -349,6 +355,18 @@ func (r *ChalkosControlPlaneReconciler) reconcile(ctx context.Context, s *scope)
 		return ctrl.Result{}, err
 	}
 	guarded := r.guard(ctx, s)
+	health, err := r.reconcileHealth(ctx, s, sec)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	orphan, err := r.removeOrphanMember(ctx, s, sec)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	remediation, err := r.reconcileRemediation(ctx, s, sec)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 	res, err := r.initialize(ctx, s, sec)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -367,6 +385,7 @@ func (r *ChalkosControlPlaneReconciler) reconcile(ctx context.Context, s *scope)
 		return ctrl.Result{}, err
 	}
 	res = earliest(earliest(earliest(res, down), roll), earliest(guarded, earliest(r.untilRolloutAfter(s), r.observeFiles(ctx, s))))
+	res = earliest(earliest(earliest(res, health), orphan), remediation)
 	if !s.initialized() {
 		return res, nil
 	}
@@ -458,7 +477,9 @@ func (r *ChalkosControlPlaneReconciler) renewKubeconfig(ctx context.Context, s *
 }
 
 // initialize bootstraps the cluster on the first Machine once it is installed, and marks the
-// control plane initialized once that node applied the cluster's add-ons.
+// control plane initialized once that node applied the cluster's add-ons. It waits while this
+// reconcile took a step already, as a remediation that deleted the first Machine: the step
+// reconciles again.
 //
 // The Machine is recorded before the call, so that no later reconcile bootstraps another one.
 // When the record is lost, as when the status write after the record fails, a later reconcile
@@ -468,7 +489,7 @@ func (r *ChalkosControlPlaneReconciler) renewKubeconfig(ctx context.Context, s *
 // initialized: its etcd went with it, and a new first Machine cannot start a second cluster
 // beside one that answers.
 func (r *ChalkosControlPlaneReconciler) initialize(ctx context.Context, s *scope, sec clustersecrets.Secrets) (ctrl.Result, error) {
-	if s.initialized() {
+	if s.initialized() || s.stepped {
 		return ctrl.Result{}, nil
 	}
 	if name := s.cp.Status.BootstrappedMachine; name != "" && s.machine(name) == nil {
@@ -566,12 +587,30 @@ func (r *ChalkosControlPlaneReconciler) nodeStatus(ctx context.Context, s *scope
 	if ns, ok := s.statuses[m.Name]; ok {
 		return ns.status, ns.err
 	}
-	st, err := r.Node.KubernetesStatus(ctx, machineutil.InternalIP(m), sec, m.Name)
+	st, err := r.readStatus(ctx, m, sec)
 	if s.statuses == nil {
 		s.statuses = map[string]nodeStatus{}
 	}
 	s.statuses[m.Name] = nodeStatus{status: st, err: err}
 	return st, err
+}
+
+// readStatus reads the Kubernetes status of the Machine's node within r.readTimeout, and logs a
+// failure. It writes nothing to the scope, so that several may run at once.
+func (r *ChalkosControlPlaneReconciler) readStatus(ctx context.Context, m *clusterv1.Machine, sec clustersecrets.Secrets) (*kubernetesv1.StatusResponse, error) {
+	callCtx, cancel := context.WithTimeout(ctx, r.readTimeout())
+	defer cancel()
+	st, err := r.Node.KubernetesStatus(callCtx, machineutil.InternalIP(m), sec, m.Name)
+	if err != nil {
+		ctrl.LoggerFrom(ctx).Info("Reading the node's status failed", "machine", m.Name, "error", err.Error())
+	}
+	return st, err
+}
+
+// readTimeout bounds one read of a node's status, and one listing of etcd's members through a
+// node: healthTimeout, unless a test sets another.
+func (r *ChalkosControlPlaneReconciler) readTimeout() time.Duration {
+	return cmp.Or(r.readTimeoutOverride, healthTimeout)
 }
 
 // installed tells whether the Machine's ChalkosConfig reports the machine installed and the

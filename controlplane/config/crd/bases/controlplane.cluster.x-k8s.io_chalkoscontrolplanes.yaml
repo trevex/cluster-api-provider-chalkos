@@ -235,6 +235,36 @@ spec:
                 required:
                 - spec
                 type: object
+              remediation:
+                description: |-
+                  Remediation says how the control planes' Machines that a MachineHealthCheck marks unhealthy
+                  are replaced.
+                minProperties: 1
+                properties:
+                  maxRetry:
+                    description: |-
+                      MaxRetry is how many times a remediation is retried: a retry is the remediation of a Machine
+                      that replaced a remediated one and turned unhealthy within minHealthyPeriodSeconds of that
+                      remediation. Once reached, the Machine is not remediated until it turns unhealthy after
+                      minHealthyPeriodSeconds. Unset, retries are not limited.
+                    format: int32
+                    type: integer
+                  minHealthyPeriodSeconds:
+                    description: |-
+                      MinHealthyPeriodSeconds is how long after a remediation a Machine that turns unhealthy counts
+                      as a retry of it; after that it starts a new sequence, whose retries count from zero. Unset,
+                      it is 3600, an hour.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  retryPeriodSeconds:
+                    description: |-
+                      RetryPeriodSeconds is how long after a remediation a retry waits. Unset, a retry happens at
+                      once.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                type: object
               replicas:
                 default: 1
                 description: |-
@@ -317,8 +347,8 @@ spec:
               conditions:
                 description: |-
                   Conditions are the ChalkosControlPlane's current observations. Known condition types are
-                  Available, Initialized, MachinesReady, ScalingUp, ScalingDown, RollingOut, Deleting and
-                  Paused.
+                  Available, Initialized, MachinesReady, ScalingUp, ScalingDown, RollingOut, Remediating,
+                  EtcdClusterHealthy, ControlPlaneComponentsHealthy, Deleting and Paused.
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -395,6 +425,31 @@ spec:
                   certificate expires.
                 format: date-time
                 type: string
+              lastRemediation:
+                description: |-
+                  LastRemediation is the last remediation of a Machine: the one in progress, or the latest a
+                  replacement records.
+                properties:
+                  machine:
+                    description: Machine is the remediated Machine's name.
+                    maxLength: 253
+                    minLength: 1
+                    type: string
+                  retryCount:
+                    description: RetryCount is how many retries the remediation's
+                      sequence counts.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  time:
+                    description: Time is when the remediation started.
+                    format: date-time
+                    type: string
+                required:
+                - machine
+                - retryCount
+                - time
+                type: object
               lastRevokedPruneTime:
                 description: |-
                   LastRevokedPruneTime is when the controller last asked a control plane to drop the revoked

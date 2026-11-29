@@ -86,19 +86,19 @@ func TestFakeRemovesNodes(t *testing.T) {
 	f.Set("10.0.0.1", Node{Name: "cp1", Members: members})
 	f.Set("10.0.0.2", Node{Name: "cp2", EtcdLeave: func() error { return QuorumRefused("cp2") }})
 	f.Set("10.0.0.3", Node{Name: "cp3", Members: members})
-	if err := f.EtcdLeave(ctx, "10.0.0.2", s, "cp2"); connect.CodeOf(err) != connect.CodeFailedPrecondition || node.TryNextControlPlane(err) {
+	if err := f.EtcdLeave(ctx, "10.0.0.2", s, "cp2", "cp1"); connect.CodeOf(err) != connect.CodeFailedPrecondition || node.TryNextControlPlane(err) {
 		t.Errorf("EtcdLeave refused by the hook = %v, want the quorum refusal", err)
 	}
 	if _, err := f.RevokeNode(ctx, "10.0.0.1", s, "cp1", "cp2", false); !errors.As(err, new(*sdkkubernetes.EtcdMemberError)) {
 		t.Errorf("RevokeNode of an etcd member = %v, want an EtcdMemberError", err)
 	}
-	if err := f.EtcdRemoveMember(ctx, "10.0.0.1", s, "cp1", "cp1"); connect.CodeOf(err) != connect.CodeFailedPrecondition || !client.FromNode(err) {
+	if err := f.EtcdRemoveMember(ctx, "10.0.0.1", s, "cp1", "cp1", "cp3"); connect.CodeOf(err) != connect.CodeFailedPrecondition || !client.FromNode(err) {
 		t.Errorf("EtcdRemoveMember of the node's own member = %v, want the node's refusal", err)
 	}
-	if err := f.EtcdRemoveMember(ctx, "10.0.0.1", s, "cp1", "cp2"); err != nil {
+	if err := f.EtcdRemoveMember(ctx, "10.0.0.1", s, "cp1", "cp2", "cp1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.EtcdRemoveMember(ctx, "10.0.0.3", s, "cp3", "cp2"); connect.CodeOf(err) != connect.CodeNotFound || !client.FromNode(err) {
+	if err := f.EtcdRemoveMember(ctx, "10.0.0.3", s, "cp3", "cp2", ""); connect.CodeOf(err) != connect.CodeNotFound || !client.FromNode(err) {
 		t.Errorf("EtcdRemoveMember of a gone member through another node = %v, want the node's NotFound", err)
 	}
 	if resp, err := f.RevokeNode(ctx, "10.0.0.1", s, "cp1", "w1", false); err != nil || resp.GetRevokedAt() == nil {
@@ -107,7 +107,7 @@ func TestFakeRemovesNodes(t *testing.T) {
 	if resp, err := f.PruneRevoked(ctx, "10.0.0.1", s, "cp1"); err != nil || resp.GetListCapacity() == 0 {
 		t.Errorf("PruneRevoked = %v, %v", resp, err)
 	}
-	if err := f.EtcdLeave(ctx, "10.0.0.1", s, "cp1"); err != nil {
+	if err := f.EtcdLeave(ctx, "10.0.0.1", s, "cp1", "cp3"); err != nil {
 		t.Fatal(err)
 	}
 	if m, err := f.EtcdMembers(ctx, "10.0.0.3", s, "cp3"); err != nil || len(m) != 1 || m[0].GetName() != "cp3" {
@@ -116,20 +116,26 @@ func TestFakeRemovesNodes(t *testing.T) {
 	if _, err := f.EtcdMembers(ctx, "10.0.0.1", s, "cp1"); !sdkkubernetes.NotEtcdMember(err) {
 		t.Errorf("EtcdMembers of a node that left = %v, want NotEtcdMember", err)
 	}
-	if err := f.EtcdRemoveMember(ctx, "10.0.0.1", s, "cp1", "cp3"); !sdkkubernetes.NotEtcdMember(err) {
+	if err := f.EtcdRemoveMember(ctx, "10.0.0.1", s, "cp1", "cp3", ""); !sdkkubernetes.NotEtcdMember(err) {
 		t.Errorf("EtcdRemoveMember through a node that left = %v, want NotEtcdMember", err)
 	}
-	if err := f.EtcdLeave(ctx, "10.0.0.1", s, "cp1"); !sdkkubernetes.NotEtcdMember(err) {
+	if err := f.EtcdLeave(ctx, "10.0.0.1", s, "cp1", ""); !sdkkubernetes.NotEtcdMember(err) {
 		t.Errorf("EtcdLeave again = %v, want NotEtcdMember", err)
 	}
 	n, _ := f.Node("10.0.0.1")
 	if n.Leaves != 2 || !n.Left || !slices.Equal(n.Removed, []string{"cp2"}) || !slices.Equal(n.Revoked, []string{"w1"}) || n.Prunes != 1 {
 		t.Errorf("recorded %d leaves, left %v, removed %v, revoked %v, %d prunes", n.Leaves, n.Left, n.Removed, n.Revoked, n.Prunes)
 	}
-	if err := f.EtcdLeave(ctx, "10.0.0.1", s, "cp2"); !errors.Is(err, sdk.ErrOtherNode) {
+	if want := []string{"cp3", "cp1", "cp3", "", ""}; !slices.Equal(n.HandOffTo, want) {
+		t.Errorf("hand-offs through cp1 %q, want %q", n.HandOffTo, want)
+	}
+	if n, _ := f.Node("10.0.0.2"); !slices.Equal(n.HandOffTo, []string{"cp1"}) {
+		t.Errorf("hand-offs of the refused leave %q, want cp1", n.HandOffTo)
+	}
+	if err := f.EtcdLeave(ctx, "10.0.0.1", s, "cp2", ""); !errors.Is(err, sdk.ErrOtherNode) {
 		t.Errorf("EtcdLeave as another name = %v, want ErrOtherNode", err)
 	}
-	if err := f.EtcdLeave(ctx, "10.0.0.9", s, "cp9"); !node.Unreachable(err) || !node.TryNextControlPlane(err) {
+	if err := f.EtcdLeave(ctx, "10.0.0.9", s, "cp9", ""); !node.Unreachable(err) || !node.TryNextControlPlane(err) {
 		t.Errorf("EtcdLeave at a missing address = %v, want it unreachable", err)
 	}
 }
@@ -143,13 +149,13 @@ func TestFakeRemovesANamelessLearner(t *testing.T) {
 		{Id: 0x1a, Name: "cp1"},
 		{Id: 0xbeef, Learner: true, PeerUrls: []string{"https://10.0.0.3:2380"}},
 	}})
-	if err := f.EtcdRemoveMember(ctx, "10.0.0.1", s, "cp1", "cp3"); connect.CodeOf(err) != connect.CodeNotFound {
+	if err := f.EtcdRemoveMember(ctx, "10.0.0.1", s, "cp1", "cp3", ""); connect.CodeOf(err) != connect.CodeNotFound {
 		t.Errorf("EtcdRemoveMember by the learner's node name = %v, want NotFound", err)
 	}
 	if m, _ := f.EtcdMembers(ctx, "10.0.0.1", s, "cp1"); len(m) != 2 {
 		t.Errorf("members %v, want the learner still listed", m)
 	}
-	if err := f.EtcdRemoveMember(ctx, "10.0.0.1", s, "cp1", "BEEF"); err != nil {
+	if err := f.EtcdRemoveMember(ctx, "10.0.0.1", s, "cp1", "BEEF", ""); err != nil {
 		t.Fatal(err)
 	}
 	if n, _ := f.Node("10.0.0.1"); len(n.Members) != 1 || !slices.Equal(n.Removed, []string{"BEEF"}) {
@@ -172,7 +178,7 @@ func TestFakeHooksRefuse(t *testing.T) {
 			return &kubernetesv1.PruneRevokedResponse{Pruned: []string{"w0"}, ListLength: 10, ListCapacity: 90_000}, nil
 		},
 	})
-	if err := f.EtcdRemoveMember(ctx, "10.0.0.1", s, "cp1", "cp2"); connect.CodeOf(err) != connect.CodeFailedPrecondition {
+	if err := f.EtcdRemoveMember(ctx, "10.0.0.1", s, "cp1", "cp2", ""); connect.CodeOf(err) != connect.CodeFailedPrecondition {
 		t.Errorf("EtcdRemoveMember = %v, want the quorum refusal", err)
 	}
 	if _, err := f.RevokeNode(ctx, "10.0.0.1", s, "cp1", "w1", false); !sdkkubernetes.RevokedListFull(err) {
@@ -207,11 +213,34 @@ func TestFakeLastVoterDoesNotLeave(t *testing.T) {
 	f := New()
 	members := []*kubernetesv1.EtcdMember{{Id: 0x1a, Name: "cp1"}, {Id: 0x2b, Name: "cp2", Learner: true}}
 	f.Set("10.0.0.1", Node{Name: "cp1", Members: members})
-	err := f.EtcdLeave(ctx, "10.0.0.1", s, "cp1")
+	err := f.EtcdLeave(ctx, "10.0.0.1", s, "cp1", "")
 	if connect.CodeOf(err) != connect.CodeFailedPrecondition || !client.FromNode(err) || sdkkubernetes.NotEtcdMember(err) {
 		t.Errorf("EtcdLeave of the last voter = %v, want the node's refusal", err)
 	}
 	if n, _ := f.Node("10.0.0.1"); n.Left || len(n.Members) != 2 {
 		t.Errorf("left %v, members %v after a refused leave", n.Left, n.Members)
+	}
+}
+
+// A KubernetesStatus hook sees the call's context, may block until it is done, and fails the call
+// with its error.
+func TestFakeStatusHook(t *testing.T) {
+	var s clustersecrets.Secrets
+	f := New()
+	f.Set("10.0.0.1", Node{Name: "cp-1", Status: &kubernetesv1.StatusResponse{Phase: kubernetesv1.Phase_PHASE_BOOTSTRAPPED}})
+	f.Update("10.0.0.1", func(n *Node) {
+		n.KubernetesStatus = func(ctx context.Context) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := f.KubernetesStatus(ctx, "10.0.0.1", s, "cp-1"); !errors.Is(err, context.Canceled) {
+		t.Errorf("KubernetesStatus of a node that never answers = %v, want the context's error", err)
+	}
+	f.Update("10.0.0.1", func(n *Node) { n.KubernetesStatus = func(context.Context) error { return nil } })
+	if st, err := f.KubernetesStatus(t.Context(), "10.0.0.1", s, "cp-1"); err != nil || st.GetPhase() != kubernetesv1.Phase_PHASE_BOOTSTRAPPED {
+		t.Errorf("KubernetesStatus through a hook that lets it through = %v, %v", st, err)
 	}
 }

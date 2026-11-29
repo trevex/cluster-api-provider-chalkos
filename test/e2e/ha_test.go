@@ -29,9 +29,13 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -45,10 +49,11 @@ import (
 const controlPlaneLabel = "node-role.kubernetes.io/control-plane"
 
 // TestHA scales the lab's control plane 1 → 3, checks that a change of a fixed field is refused,
-// scales the workers away, rolls the control plane with maxSurge 1 and with maxSurge 0, and scales
-// it back to one. Each step waits until the Machines' nodes are Ready and etcd lists one healthy
-// member per control plane, and the removed control planes are revoked, oldest first, their Nodes
-// gone. It needs about 12 GiB for its VMs at the peak: four control planes while a roll surges.
+// scales the workers away, remediates a control plane whose VM stops, rolls the control plane with
+// maxSurge 1 and with maxSurge 0, and scales it back to one. Each step waits until the Machines'
+// nodes are Ready and etcd lists one healthy member per control plane, and the removed control
+// planes are revoked, oldest first, their Nodes gone. It needs about 12 GiB for its VMs at the
+// peak: four control planes while a roll surges.
 func TestHA(t *testing.T) {
 	l := newLab(t)
 	ctx := t.Context()
@@ -82,7 +87,10 @@ func TestHA(t *testing.T) {
 		return err == nil && len(ms) == 0, fmt.Sprintf("%d worker Machines", len(ms)), err
 	})
 
-	// 4. rollout.after replaces the three control planes oldest first, with maxSurge 1 and then 0.
+	// 4. A MachineHealthCheck remediates the control plane whose VM stops.
+	l.remediate(ctx)
+
+	// 5. rollout.after replaces the three control planes oldest first, with maxSurge 1 and then 0.
 	l.roll(ctx, 1)
 	l.roll(ctx, 0)
 	if cps, err = l.machinesOf(ctx, true); err != nil || len(cps) != 3 {
@@ -90,7 +98,7 @@ func TestHA(t *testing.T) {
 	}
 	oldestFirst = sortedByCreation(cps)
 
-	// 5. The control plane scales back to one, removing the oldest Machine first, then the next.
+	// 6. The control plane scales back to one, removing the oldest Machine first, then the next.
 	scaled := time.Now()
 	l.scaleControlPlane(ctx, 1)
 	l.waitFor(ctx, "one control-plane Machine", 30*time.Minute, func(ctx context.Context) (bool, string, error) {
@@ -117,7 +125,7 @@ func TestHA(t *testing.T) {
 	l.wantMembers(ctx, left)
 	l.checkHooks(ctx)
 
-	// 6. The control plane's Node carries the control-plane label.
+	// 7. The control plane's Node carries the control-plane label.
 	c, state, err := l.workloadClient(ctx)
 	if c == nil {
 		t.Fatalf("the workload cluster: %s %v", state, err)
@@ -202,6 +210,147 @@ func (l *lab) checkFixedFieldRefused(ctx context.Context) {
 		}
 		return c.Reason == controlplanev1.NotRollingOutReason, fmt.Sprintf("RollingOut %s %s: %s", c.Status, c.Reason, c.Message), nil
 	})
+}
+
+// virtualMachine is KubeVirt's VirtualMachine, read unstructured.
+var virtualMachine = schema.GroupVersionKind{Group: "kubevirt.io", Version: "v1", Kind: "VirtualMachine"}
+
+// remediate applies a MachineHealthCheck to the control planes that remediates a Machine whose etcd
+// member is not healthy for ten minutes, stops the VM of the oldest of the three control planes,
+// and waits until its Machine is gone and a replacement joined. EtcdMemberHealthy must turn False
+// on the stopped Machine before it is deleted. Its etcd member must be gone, which only a peer can
+// remove while its VM is stopped, and its Node gone and revoked. The replacement must carry the
+// readiness gates, all five health conditions True, and the record of the remediation, as
+// status.lastRemediation does. The MachineHealthCheck is deleted after, so that it does not act
+// on the rolls.
+func (l *lab) remediate(ctx context.Context) {
+	l.t.Helper()
+	start := time.Now()
+	cps, err := l.machinesOf(ctx, true)
+	if err != nil || len(cps) != 3 {
+		l.t.Fatalf("%d control-plane Machines before the remediation, %v", len(cps), err)
+	}
+	stopped := sortedByCreation(cps)[0]
+	// The timeout of EtcdMemberHealthy outlasts a replacement's join, during which its member is
+	// missing or a learner.
+	mhc := &clusterv1.MachineHealthCheck{
+		ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: clusterName + "-control-plane"},
+		Spec: clusterv1.MachineHealthCheckSpec{
+			ClusterName: clusterName,
+			Selector:    metav1.LabelSelector{MatchLabels: map[string]string{clusterv1.MachineControlPlaneNameLabel: clusterName}},
+			Checks: clusterv1.MachineHealthCheckChecks{
+				NodeStartupTimeoutSeconds: ptr.To[int32](1800),
+				UnhealthyNodeConditions: []clusterv1.UnhealthyNodeCondition{
+					{Type: corev1.NodeReady, Status: corev1.ConditionUnknown, TimeoutSeconds: ptr.To[int32](900)},
+				},
+				UnhealthyMachineConditions: []clusterv1.UnhealthyMachineCondition{
+					{Type: controlplanev1.MachineEtcdMemberHealthyCondition, Status: metav1.ConditionFalse, TimeoutSeconds: ptr.To[int32](600)},
+				},
+			},
+		},
+	}
+	if err := l.c.Create(ctx, mhc); err != nil {
+		l.t.Fatal(err)
+	}
+	defer func() {
+		if err := l.c.Delete(context.WithoutCancel(ctx), mhc); err != nil && !apierrors.IsNotFound(err) {
+			l.t.Errorf("deleting the MachineHealthCheck: %v", err)
+		}
+	}()
+	l.stopVM(ctx, stopped.Name)
+
+	sawFalse := false
+	l.waitFor(ctx, "the stopped control plane to be remediated", 30*time.Minute, func(ctx context.Context) (bool, string, error) {
+		m := &clusterv1.Machine{}
+		switch err := l.c.Get(ctx, client.ObjectKeyFromObject(&stopped), m); {
+		case apierrors.IsNotFound(err) && sawFalse:
+			return true, "", nil
+		case apierrors.IsNotFound(err):
+			return false, "", fmt.Errorf("the Machine %s went before its EtcdMemberHealthy turned False", stopped.Name)
+		case err != nil:
+			return false, "", err
+		}
+		if c := meta.FindStatusCondition(m.Status.Conditions, controlplanev1.MachineEtcdMemberHealthyCondition); m.DeletionTimestamp.IsZero() && c != nil && c.Status == metav1.ConditionFalse {
+			sawFalse = true
+		}
+		if !m.DeletionTimestamp.IsZero() && !sawFalse {
+			return false, "", fmt.Errorf("the Machine %s is deleted before its EtcdMemberHealthy turned False", stopped.Name)
+		}
+		return false, conditionsSummary(m.Status.Conditions, controlplanev1.MachineEtcdMemberHealthyCondition,
+			clusterv1.MachineHealthCheckSucceededCondition, clusterv1.MachineOwnerRemediatedCondition), nil
+	})
+	after := sortedByCreation(l.waitForMachinesReady(ctx, 3, 30*time.Minute))
+	var repl *clusterv1.Machine
+	for i := range after {
+		if !slices.ContainsFunc(cps, func(c clusterv1.Machine) bool { return c.Name == after[i].Name }) {
+			repl = &after[i]
+		}
+	}
+	if repl == nil {
+		l.t.Fatalf("no replacement among %v", machineNames(after))
+	}
+	if record := repl.Annotations[controlplanev1.RemediationForAnnotation]; !strings.Contains(record, stopped.Name) {
+		l.t.Errorf("the replacement %s records %q, want the remediation of %s", repl.Name, record, stopped.Name)
+	}
+	for _, g := range controlplanev1.MachineReadinessGates {
+		if !slices.Contains(repl.Spec.ReadinessGates, g) {
+			l.t.Errorf("the replacement's readiness gates %v lack %s", repl.Spec.ReadinessGates, g.ConditionType)
+		}
+	}
+	// The control plane reads the health once a minute.
+	health := []string{controlplanev1.MachineEtcdMemberHealthyCondition, controlplanev1.MachineEtcdPodHealthyCondition,
+		controlplanev1.MachineAPIServerPodHealthyCondition, controlplanev1.MachineControllerManagerPodHealthyCondition,
+		controlplanev1.MachineSchedulerPodHealthyCondition}
+	l.waitFor(ctx, "the replacement's health conditions to be True", 5*time.Minute, func(ctx context.Context) (bool, string, error) {
+		m := &clusterv1.Machine{}
+		if err := l.c.Get(ctx, client.ObjectKeyFromObject(repl), m); err != nil {
+			return false, "", err
+		}
+		done := !slices.ContainsFunc(health, func(typ string) bool {
+			c := meta.FindStatusCondition(m.Status.Conditions, typ)
+			return c == nil || c.Status != metav1.ConditionTrue
+		})
+		return done, conditionsSummary(m.Status.Conditions, health...), nil
+	})
+	cp := &controlplanev1.ChalkosControlPlane{}
+	if err := l.c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: clusterName}, cp); err != nil {
+		l.t.Fatal(err)
+	}
+	if cp.Status.LastRemediation.Machine != stopped.Name {
+		l.t.Errorf("lastRemediation %+v, want %s", cp.Status.LastRemediation, stopped.Name)
+	}
+	// etcd lists exactly the three Machines left, so the stopped Machine's member is gone: its node
+	// could not leave, so a peer removed it.
+	l.wantMembers(ctx, after)
+	l.checkRemoved(ctx, stopped.Name, after[0].Name)
+	l.checkHooks(ctx)
+	l.t.Logf("remediated the stopped control plane %s in %s", stopped.Name, since(start))
+}
+
+// stopVM stops the KubeVirt VM of the Machine, which CAPK names after it, by setting its
+// runStrategy to Halted, or with virtctl stop when that patch fails, and waits until KubeVirt
+// reports the VM stopped. CAPK creates a VM only while it has none, so it leaves the runStrategy
+// alone.
+func (l *lab) stopVM(ctx context.Context, name string) {
+	l.t.Helper()
+	vm := &unstructured.Unstructured{}
+	vm.SetGroupVersionKind(virtualMachine)
+	vm.SetNamespace(namespace)
+	vm.SetName(name)
+	if err := l.c.Patch(ctx, vm, client.RawPatch(types.MergePatchType, []byte(`{"spec":{"runStrategy":"Halted"}}`))); err != nil {
+		l.t.Logf("setting the runStrategy of the VM %s failed (%v); stopping it with virtctl", name, err)
+		if out, err := l.run(ctx, "virtctl", "stop", "-n", namespace, name); err != nil {
+			l.t.Fatalf("stopping the VM %s: %v: %s", name, err, out)
+		}
+	}
+	l.waitFor(ctx, "the VM "+name+" to stop", 5*time.Minute, func(ctx context.Context) (bool, string, error) {
+		if err := l.c.Get(ctx, client.ObjectKeyFromObject(vm), vm); err != nil {
+			return false, "", err
+		}
+		status, _, _ := unstructured.NestedString(vm.Object, "status", "printableStatus")
+		return status == "Stopped", "the VM is " + status, nil
+	})
+	l.t.Logf("stopped the VM of the control plane %s", name)
 }
 
 // roll sets spec.rollout.after to now and maxSurge, and waits until each of the three

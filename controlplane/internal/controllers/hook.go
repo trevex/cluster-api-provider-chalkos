@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
+	"sigs.k8s.io/cluster-api/util/conditions"
 
 	kubernetesv1 "github.com/trevex/chalkos/pkg/api/kubernetes/v1"
 	"github.com/trevex/chalkos/pkg/clustersecrets"
@@ -167,8 +168,11 @@ func (r *ChalkosControlPlaneReconciler) reconcileHook(ctx context.Context, s *sc
 			return ctrl.Result{}, true, nil
 		}
 	}
-	if len(peers) > 0 && (!r.leaveEtcd(passCtx, s, m, peers, sec) || !r.revokeControlPlane(passCtx, s, m, peers, sec)) {
-		return ctrl.Result{RequeueAfter: machineutil.HookRetry}, false, nil
+	if len(peers) > 0 {
+		leader := leadershipTarget(s, m)
+		if !r.leaveEtcd(passCtx, s, m, peers, sec, leader) || !r.revokeControlPlane(passCtx, s, m, peers, sec) {
+			return ctrl.Result{RequeueAfter: machineutil.HookRetry}, false, nil
+		}
 	}
 	if err := machineutil.RemoveHook(ctx, r.Client, m); err != nil {
 		return ctrl.Result{}, false, err
@@ -263,16 +267,60 @@ func (r *ChalkosControlPlaneReconciler) everReached(ctx context.Context, m *clus
 	return ptr.Deref(st.Installed, false) || st.LastInstallTime != nil || len(st.MaintenanceFingerprints) > 0, nil
 }
 
+// leadershipTarget is the control plane to hand etcd's leadership to when the Machine m leaves
+// while its member leads, as Cluster API's own control plane picks it: among the other Machines
+// not being deleted that have a nodeRef, one whose EtcdMemberHealthy is True first, then one a
+// MachineHealthCheck finds healthy, then one that is up to date, then the newest. It reads the
+// Machines as the last reconcile and Cluster API's Machine controller wrote them, and asks no
+// node. Empty when no other Machine has a nodeRef; chalkd then takes the first healthy voter by
+// name, as it does when the one named is no healthy voter.
+func leadershipTarget(s *scope, m *clusterv1.Machine) string {
+	var candidates []*clusterv1.Machine
+	for i := range s.machines {
+		if c := &s.machines[i]; c.Name != m.Name && c.Status.NodeRef.IsDefined() {
+			candidates = append(candidates, c)
+		}
+	}
+	if len(candidates) == 0 {
+		return ""
+	}
+	rank := func(c *clusterv1.Machine) []bool {
+		return []bool{
+			conditions.IsTrue(c, controlplanev1.MachineEtcdMemberHealthyCondition),
+			conditions.IsTrue(c, clusterv1.MachineHealthCheckSucceededCondition),
+			conditions.IsTrue(c, clusterv1.MachineUpToDateCondition),
+		}
+	}
+	return slices.MinFunc(candidates, func(a, b *clusterv1.Machine) int {
+		ra, rb := rank(a), rank(b)
+		for i := range ra {
+			if ra[i] != rb[i] {
+				if ra[i] {
+					return -1
+				}
+				return 1
+			}
+		}
+		// The newest first; among Machines of the same second, the last by name, as listMachines
+		// orders them.
+		if c := b.CreationTimestamp.Compare(a.CreationTimestamp.Time); c != 0 {
+			return c
+		}
+		return cmp.Compare(b.Name, a.Name)
+	}).Name
+}
+
 // leaveEtcd takes the Machine's node out of etcd: the node leaves, or, when it cannot be reached
 // as itself, or refuses while a peer lists its member as unhealthy, a peer removes its member. A
 // node that is no member, or a member etcd does not list, counts as out. It tells whether the
-// node is out; otherwise s says what the step waits on.
-func (r *ChalkosControlPlaneReconciler) leaveEtcd(ctx context.Context, s *scope, m *clusterv1.Machine, peers []clusterv1.Machine, sec clustersecrets.Secrets) bool {
+// node is out; otherwise s says what the step waits on. leader names the control plane to hand
+// etcd's leadership to when m's member leads, as leadershipTarget picks it.
+func (r *ChalkosControlPlaneReconciler) leaveEtcd(ctx context.Context, s *scope, m *clusterv1.Machine, peers []clusterv1.Machine, sec clustersecrets.Secrets, leader string) bool {
 	addr := machineutil.InternalIP(m)
 	err := errNoAddress
 	if addr != "" {
 		callCtx, cancel := context.WithTimeout(ctx, machineutil.HookCallTimeout)
-		err = r.Node.EtcdLeave(callCtx, addr, sec, m.Name)
+		err = r.Node.EtcdLeave(callCtx, addr, sec, m.Name, leader)
 		cancel()
 	}
 	var why string
@@ -302,7 +350,7 @@ func (r *ChalkosControlPlaneReconciler) leaveEtcd(ctx context.Context, s *scope,
 		if paddr == "" {
 			continue
 		}
-		perr := r.removeMember(ctx, paddr, sec, p.Name, m)
+		perr := r.removeMember(ctx, paddr, sec, p.Name, m, leader)
 		if perr == nil {
 			ctrl.LoggerFrom(ctx).Info("Removed the etcd member of a Machine through a peer", "machine", m.Name, "through", p.Name, "error", err.Error())
 			return true
@@ -352,11 +400,12 @@ func (r *ChalkosControlPlaneReconciler) unhealthyMember(ctx context.Context, m *
 // addr. A member etcd does not list is removed already, unless etcd lists a learner without a
 // name at the node's peer URL: a learner that never started, which only its ID finds. chalkd
 // builds the peer URL from one of the node's addresses, not necessarily the Machine's first
-// InternalIP, so each of the Machine's InternalIPs is matched.
-func (r *ChalkosControlPlaneReconciler) removeMember(ctx context.Context, addr string, sec clustersecrets.Secrets, via string, m *clusterv1.Machine) error {
+// InternalIP, so each of the Machine's InternalIPs is matched. leader names the control plane to
+// hand etcd's leadership to when m's member leads.
+func (r *ChalkosControlPlaneReconciler) removeMember(ctx context.Context, addr string, sec clustersecrets.Secrets, via string, m *clusterv1.Machine, leader string) error {
 	callCtx, cancel := context.WithTimeout(ctx, machineutil.HookCallTimeout)
 	defer cancel()
-	err := r.Node.EtcdRemoveMember(callCtx, addr, sec, via, m.Name)
+	err := r.Node.EtcdRemoveMember(callCtx, addr, sec, via, m.Name, leader)
 	if connect.CodeOf(err) != connect.CodeNotFound {
 		return err
 	}
@@ -373,7 +422,7 @@ func (r *ChalkosControlPlaneReconciler) removeMember(ctx context.Context, addr s
 			return fmt.Errorf("etcd lists a learner without a name, %x, and the Machine has no address to tell whether it is its own", mem.GetId())
 		}
 		if slices.ContainsFunc(mem.GetPeerUrls(), func(u string) bool { return slices.Contains(peerURLs, u) }) {
-			err := r.Node.EtcdRemoveMember(callCtx, addr, sec, via, fmt.Sprintf("%x", mem.GetId()))
+			err := r.Node.EtcdRemoveMember(callCtx, addr, sec, via, fmt.Sprintf("%x", mem.GetId()), leader)
 			if connect.CodeOf(err) == connect.CodeNotFound {
 				return nil
 			}

@@ -210,6 +210,8 @@ func setStatus(s *scope) {
 	default:
 		conditions.Set(s.cp, metav1.Condition{Type: controlplanev1.MachinesReadyCondition, Status: metav1.ConditionTrue, Reason: controlplanev1.MachinesReadyReason})
 	}
+	setRemediating(s)
+	setLastRemediation(s)
 }
 
 // setDeleting sets the Deleting condition: false while the ChalkosControlPlane is not being

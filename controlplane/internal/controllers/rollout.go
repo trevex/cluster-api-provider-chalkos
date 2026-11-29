@@ -124,13 +124,20 @@ func (r *ChalkosControlPlaneReconciler) untilRolloutAfter(s *scope) ctrl.Result 
 
 // syncMachines brings each Machine that is not being deleted in line with the ChalkosControlPlane
 // where that needs no new Machine: the machine template's labels and annotations, the spec hash
-// of a Machine made before Machines carried one, and its UpToDate condition. Labels and
-// annotations the template no longer names stay.
+// of a Machine made before Machines carried one, the readiness gates it lacks, and its UpToDate
+// condition. Labels and annotations the template no longer names stay.
 func (r *ChalkosControlPlaneReconciler) syncMachines(ctx context.Context, s *scope) error {
 	labels := machineLabels(s.cp, s.cluster.Name)
 	annotations := templateAnnotations(s.cp)
 	for i := range s.machines {
 		m := &s.machines[i]
+		// The gates change the spec, and so the generation, that the conditions set below and the
+		// health conditions observe: the Machine is patched first and read back from the answer.
+		if base := m.DeepCopy(); addReadinessGates(m) {
+			if err := r.Client.Patch(ctx, m, client.MergeFrom(base)); err != nil {
+				return fmt.Errorf("add the readiness gates of the Machine %s: %w", m.Name, err)
+			}
+		}
 		h, err := patch.NewHelper(m, r.Client)
 		if err != nil {
 			return err
@@ -145,7 +152,8 @@ func (r *ChalkosControlPlaneReconciler) syncMachines(ctx context.Context, s *sco
 		if why := s.outOfDate(m); why != "" {
 			want.Status, want.Reason, want.Message = metav1.ConditionFalse, clusterv1.MachineNotUpToDateReason, why
 		}
-		if got := conditions.Get(m, want.Type); got == nil || got.Status != want.Status || got.Reason != want.Reason || got.Message != want.Message {
+		if got := conditions.Get(m, want.Type); got == nil || got.Status != want.Status || got.Reason != want.Reason || got.Message != want.Message ||
+			got.ObservedGeneration != m.Generation {
 			conditions.Set(m, want)
 			changed = true
 		}

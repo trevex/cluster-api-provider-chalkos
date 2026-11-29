@@ -72,11 +72,13 @@ func machineLabels(cp *controlplanev1.ChalkosControlPlane, cluster string) map[s
 }
 
 // templateAnnotations are the machine template's annotations without those the controller sets
-// itself, the spec hash and the pre-terminate hook, which the template cannot override.
+// itself, the spec hash, the pre-terminate hook and the remediation record, which the template
+// cannot override.
 func templateAnnotations(cp *controlplanev1.ChalkosControlPlane) map[string]string {
 	annotations := maps.Clone(cp.Spec.MachineTemplate.ObjectMeta.Annotations)
 	delete(annotations, controlplanev1.SpecHashAnnotation)
 	delete(annotations, machineutil.HookAnnotation)
+	delete(annotations, controlplanev1.RemediationForAnnotation)
 	return annotations
 }
 
@@ -113,8 +115,12 @@ func (r *ChalkosControlPlaneReconciler) listMachines(ctx context.Context, s *sco
 // deleted, etcd must list only healthy voting members of the Machines: the replacement of a
 // single control plane joins its etcd, while one of several that is down and still a member keeps
 // etcd from growing by a member it may lose quorum with. While a guard holds, no Machine is
-// created.
+// created. No Machine is created in a reconcile that took another step.
 func (r *ChalkosControlPlaneReconciler) scaleUp(ctx context.Context, s *scope, sec clustersecrets.Secrets) (ctrl.Result, error) {
+	if s.stepped {
+		// The step taken in this reconcile reconciles again.
+		return ctrl.Result{}, nil
+	}
 	want := int(ptr.Deref(s.cp.Spec.Replicas, 1))
 	if len(s.machines) >= want {
 		return ctrl.Result{}, nil
@@ -169,7 +175,9 @@ func (r *ChalkosControlPlaneReconciler) scaleUp(ctx context.Context, s *scope, s
 
 // createMachine creates a control-plane Machine with its infrastructure, cloned from the machine
 // template's, and its ChalkosConfig, all of the same name. When one of them cannot be created, the
-// others are deleted again.
+// others are deleted again. A Machine created while a remediation is in progress is its
+// replacement: it carries the remediation's record as RemediationForAnnotation, and the
+// ChalkosControlPlane drops RemediationInProgressAnnotation.
 func (r *ChalkosControlPlaneReconciler) createMachine(ctx context.Context, s *scope) (*clusterv1.Machine, error) {
 	cp := s.cp
 	name := fmt.Sprintf("%s-%s", cp.Name, utilrand.String(5))
@@ -222,6 +230,12 @@ func (r *ChalkosControlPlaneReconciler) createMachine(ctx context.Context, s *sc
 	// Only the Machine carries the pre-terminate hook.
 	machineAnnotations := maps.Clone(cfgAnnotations)
 	machineAnnotations[machineutil.HookAnnotation] = machineutil.ControlPlaneHookOwner
+	// The replacement of a remediated Machine takes the record over, so that its own remediation
+	// counts as a retry.
+	record, remediates := cp.Annotations[controlplanev1.RemediationInProgressAnnotation]
+	if remediates {
+		machineAnnotations[controlplanev1.RemediationForAnnotation] = record
+	}
 	deletion := cp.Spec.MachineTemplate.Spec.Deletion
 	m := &clusterv1.Machine{
 		ObjectMeta: metav1.ObjectMeta{
@@ -231,6 +245,9 @@ func (r *ChalkosControlPlaneReconciler) createMachine(ctx context.Context, s *sc
 		Spec: clusterv1.MachineSpec{
 			ClusterName: s.cluster.Name,
 			Version:     cp.Spec.Version,
+			// The Machine's Ready waits for its control plane's health, as with Cluster API's own
+			// control plane.
+			ReadinessGates: slices.Clone(controlplanev1.MachineReadinessGates),
 			Bootstrap: clusterv1.Bootstrap{ConfigRef: clusterv1.ContractVersionedObjectReference{
 				APIGroup: bootstrapv1.GroupVersion.Group, Kind: "ChalkosConfig", Name: name,
 			}},
@@ -244,6 +261,10 @@ func (r *ChalkosControlPlaneReconciler) createMachine(ctx context.Context, s *sc
 	}
 	if err := r.Client.Create(ctx, m); err != nil {
 		return nil, r.cleanUp(ctx, fmt.Errorf("create the Machine: %w", err), infra, cfg)
+	}
+	if remediates {
+		// The ChalkosControlPlane's patch at the end of the reconcile writes it.
+		delete(cp.Annotations, controlplanev1.RemediationInProgressAnnotation)
 	}
 	return m, nil
 }

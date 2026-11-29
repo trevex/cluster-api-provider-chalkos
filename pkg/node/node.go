@@ -65,17 +65,20 @@ type Client interface {
 	// left would have no healthy quorum; a node that is no etcd member, or left etcd already,
 	// refuses with the NotEtcdMember detail, which sdkkubernetes.NotEtcdMember tells. Only that
 	// node can leave: another control plane answering in its place would be wrong, so callers
-	// do not move on to the next control plane. The node waits for etcd without a bound of its
-	// own, so ctx needs a deadline.
-	EtcdLeave(ctx context.Context, addr string, s clustersecrets.Secrets, name string) error
+	// do not move on to the next control plane. When its member leads, it hands etcd's leadership
+	// to the control plane leader, or, when that is empty or no healthy voter, to the first
+	// healthy voter by name. The node waits for etcd without a bound of its own, so ctx needs a
+	// deadline.
+	EtcdLeave(ctx context.Context, addr string, s clustersecrets.Secrets, name, leader string) error
 	// EtcdRemoveMember removes the etcd member, a node's name or a member's ID in hex, through
 	// the control plane name at addr, which refuses to remove its own member. It is refused while
 	// the voters left would have no healthy quorum, and with connect.CodeFailedPrecondition when
 	// the member went while the call ran. A member etcd does not list fails with
 	// connect.CodeNotFound; a learner that has not started has no name yet, and is found only by
-	// its ID. An empty member fails with ErrNoMember before any call. The node waits for etcd
-	// without a bound of its own, so ctx needs a deadline.
-	EtcdRemoveMember(ctx context.Context, addr string, s clustersecrets.Secrets, name, member string) error
+	// its ID. An empty member fails with ErrNoMember before any call. A member that leads hands
+	// etcd's leadership off first, as EtcdLeave does. The node waits for etcd without a bound of
+	// its own, so ctx needs a deadline.
+	EtcdRemoveMember(ctx context.Context, addr string, s clustersecrets.Secrets, name, member, leader string) error
 	// EtcdMembers lists etcd's members, with their health, as the control plane name at addr sees
 	// them. A node that is no etcd member refuses with the NotEtcdMember detail.
 	EtcdMembers(ctx context.Context, addr string, s clustersecrets.Secrets, name string) ([]*kubernetesv1.EtcdMember, error)
@@ -156,16 +159,16 @@ func (remote) KubernetesStatus(ctx context.Context, addr string, s clustersecret
 	return sdkkubernetes.Status(ctx, conn)
 }
 
-func (remote) EtcdLeave(ctx context.Context, addr string, s clustersecrets.Secrets, name string) error {
+func (remote) EtcdLeave(ctx context.Context, addr string, s clustersecrets.Secrets, name, leader string) error {
 	conn, _, err := dialInstalled(ctx, addr, s, name)
 	if err != nil {
 		return err
 	}
 	defer conn.Close()
-	return sdkkubernetes.EtcdLeave(ctx, conn, false)
+	return sdkkubernetes.EtcdLeave(ctx, conn, false, leader)
 }
 
-func (remote) EtcdRemoveMember(ctx context.Context, addr string, s clustersecrets.Secrets, name, member string) error {
+func (remote) EtcdRemoveMember(ctx context.Context, addr string, s clustersecrets.Secrets, name, member, leader string) error {
 	if member == "" {
 		return ErrNoMember
 	}
@@ -174,7 +177,7 @@ func (remote) EtcdRemoveMember(ctx context.Context, addr string, s clustersecret
 		return err
 	}
 	defer conn.Close()
-	_, err = sdkkubernetes.EtcdRemoveMember(ctx, conn, member, false)
+	_, err = sdkkubernetes.EtcdRemoveMember(ctx, conn, member, false, leader)
 	return err
 }
 
