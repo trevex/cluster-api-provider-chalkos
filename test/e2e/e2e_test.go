@@ -129,7 +129,13 @@ func TestLab(t *testing.T) {
 	l.checkHooks(ctx)
 	t.Logf("the workers scaled 1 → 2 → 1 in %s; %s was removed and revoked", since(scaled), removed)
 
-	// 6. Deleting the Cluster deletes the Machines, their infrastructure and VMs, the control plane
+	// 6. A rotation of the Kubernetes CAs with proceed finish runs to its end while the workers
+	// scale to two: the worker that joins during the rotation trusts the new CA alone, and the
+	// kubeconfig Secret reaches the cluster, whose three nodes are Ready.
+	l.rotateKubernetesCAs(ctx)
+	t.Logf("the Kubernetes CAs rotated after %s", since(start))
+
+	// 7. Deleting the Cluster deletes the Machines, their infrastructure and VMs, the control plane
 	// once its finalizer is removed, and the Cluster itself.
 	deleted := time.Now()
 	cluster := &clusterv1.Cluster{ObjectMeta: metav1.ObjectMeta{Namespace: namespace, Name: clusterName}}
