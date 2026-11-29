@@ -18,6 +18,8 @@ package secrets
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -45,18 +47,25 @@ const RecordAnnotation = "controlplane.cluster.x-k8s.io/chalkos-rotations"
 const MaxOutcomes = 16
 
 // InstallAnnotation holds, on the secrets Secret, the install the bootstrap provider began last:
-// the ChalkosConfig's name and the time, as name@RFC3339. Writing it moves the Secret's
-// resourceVersion, which fences the install against a rotation: a rotation Step that loaded the
+// the ChalkosConfig's name, the time and a random nonce, as name@RFC3339Nano/nonce, which differs
+// from attempt to attempt. Writing it moves the Secret's resourceVersion, which fences the install against a rotation: a rotation Step that loaded the
 // secrets before the install began conflicts on its save, and one that loads them after it sees
 // the install running when it lists the Machines.
 const InstallAnnotation = "bootstrap.cluster.x-k8s.io/chalkos-install"
 
-// FenceInstall writes InstallAnnotation with value on the secrets Secret of cluster, the
-// Cluster's namespace and name, on condition that the Secret is still at version, the
-// resourceVersion the install's secrets were read at. It tells whether it was: false when the
-// secrets changed since, so the install must be built again from them. It changes nothing else
-// of the Secret.
-func FenceInstall(ctx context.Context, c client.Writer, cluster client.ObjectKey, version, value string) (bool, error) {
+// FenceInstall writes InstallAnnotation for an install of the ChalkosConfig named config begun at
+// now, on the secrets Secret of cluster, the Cluster's namespace and name, on condition that the
+// Secret is still at version, the resourceVersion the install's secrets were read at. It tells
+// whether it was: false when the secrets changed since, so the install must be built again from
+// them. It changes nothing else of the Secret. The nonce keeps an attempt retried within the
+// clock's resolution from writing the value already there, a patch that would not move the
+// resourceVersion and so would fence nothing.
+func FenceInstall(ctx context.Context, c client.Writer, cluster client.ObjectKey, version, config string, now time.Time) (bool, error) {
+	nonce := make([]byte, 4)
+	if _, err := rand.Read(nonce); err != nil {
+		return false, err
+	}
+	value := config + "@" + now.UTC().Format(time.RFC3339Nano) + "/" + hex.EncodeToString(nonce)
 	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{
 		"resourceVersion": version,
 		"annotations":     map[string]string{InstallAnnotation: value},

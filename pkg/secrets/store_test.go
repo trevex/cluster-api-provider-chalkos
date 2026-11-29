@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -417,18 +418,18 @@ func TestFenceInstall(t *testing.T) {
 		t.Fatal(err)
 	}
 	before := secret(t, c)
-	ok, err := secrets.FenceInstall(ctx, c, cluster, before.ResourceVersion, "w1@2026-11-29T20:00:00Z")
+	ok, err := secrets.FenceInstall(ctx, c, cluster, before.ResourceVersion, "w1", fenceTime)
 	if err != nil || !ok {
 		t.Fatalf("FenceInstall = %v, %v; want fenced", ok, err)
 	}
 	after := secret(t, c)
-	if after.ResourceVersion == before.ResourceVersion || after.Annotations[secrets.InstallAnnotation] != "w1@2026-11-29T20:00:00Z" {
+	if after.ResourceVersion == before.ResourceVersion || !strings.HasPrefix(after.Annotations[secrets.InstallAnnotation], "w1@2026-11-29T20:00:00Z/") {
 		t.Errorf("version %s → %s, annotation %q", before.ResourceVersion, after.ResourceVersion, after.Annotations[secrets.InstallAnnotation])
 	}
 	if after.Annotations[secrets.RecordAnnotation] != before.Annotations[secrets.RecordAnnotation] || string(after.Data[secrets.Key]) != string(before.Data[secrets.Key]) {
 		t.Error("the fence changed the record or the secrets")
 	}
-	ok, err = secrets.FenceInstall(ctx, c, cluster, before.ResourceVersion, "w2@2026-11-29T20:01:00Z")
+	ok, err = secrets.FenceInstall(ctx, c, cluster, before.ResourceVersion, "w2", fenceTime)
 	if err != nil || ok {
 		t.Fatalf("FenceInstall at the old version = %v, %v; want not fenced", ok, err)
 	}
@@ -453,10 +454,40 @@ func TestStorePin(t *testing.T) {
 	if _, _, err := st.Load(ctx); err != nil {
 		t.Fatalf("a Load after the Store's own save: %v", err)
 	}
-	if ok, err := secrets.FenceInstall(ctx, c, cluster, secret(t, c).ResourceVersion, "w1@2026-11-29T20:00:00Z"); err != nil || !ok {
+	if ok, err := secrets.FenceInstall(ctx, c, cluster, secret(t, c).ResourceVersion, "w1", fenceTime); err != nil || !ok {
 		t.Fatalf("FenceInstall = %v, %v", ok, err)
 	}
 	if _, _, err := st.Load(ctx); !errors.Is(err, rotation.ErrConflict) {
 		t.Fatalf("a Load after the fence: %v, want ErrConflict", err)
+	}
+}
+
+// fenceTime is when the fences of the tests begin their installs.
+var fenceTime = time.Date(2026, 11, 29, 20, 0, 0, 0, time.UTC)
+
+// Two attempts of one ChalkosConfig's install within the same instant each move the Secret on,
+// so a Store pinned after the first fence conflicts after the second.
+func TestFenceInstallRetried(t *testing.T) {
+	ctx := context.Background()
+	st, c := newStore(t, time.Now())
+	ok, err := secrets.FenceInstall(ctx, c, cluster, secret(t, c).ResourceVersion, "w1", fenceTime)
+	if err != nil || !ok {
+		t.Fatalf("the first fence = %v, %v", ok, err)
+	}
+	first := secret(t, c)
+	if _, _, err := st.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	st.Pin()
+	ok, err = secrets.FenceInstall(ctx, c, cluster, first.ResourceVersion, "w1", fenceTime)
+	if err != nil || !ok {
+		t.Fatalf("the second fence = %v, %v", ok, err)
+	}
+	second := secret(t, c)
+	if second.ResourceVersion == first.ResourceVersion || second.Annotations[secrets.InstallAnnotation] == first.Annotations[secrets.InstallAnnotation] {
+		t.Fatalf("the second fence left the version %s and the annotation %q as they were", second.ResourceVersion, second.Annotations[secrets.InstallAnnotation])
+	}
+	if _, _, err := st.Load(ctx); !errors.Is(err, rotation.ErrConflict) {
+		t.Fatalf("a Load pinned before the second fence: %v, want ErrConflict", err)
 	}
 }

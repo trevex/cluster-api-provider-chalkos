@@ -435,7 +435,7 @@ func (r *ChalkosConfigReconciler) install(ctx context.Context, s *scope, addr st
 	// the checkpoint then fails with a conflict before it saves, and one that lists them after
 	// sees the install. A fence that finds the secrets changed installs nothing, and the next pass
 	// builds the install again from the secrets of then.
-	fenced, err := secrets.FenceInstall(ctx, r.Client, client.ObjectKeyFromObject(s.cluster), version, s.cfg.Name+"@"+time.Now().UTC().Format(time.RFC3339))
+	fenced, err := secrets.FenceInstall(ctx, r.Client, client.ObjectKeyFromObject(s.cluster), version, s.cfg.Name, time.Now())
 	switch {
 	case err != nil:
 		return ctrl.Result{}, err

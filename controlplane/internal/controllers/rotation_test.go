@@ -876,7 +876,7 @@ func TestRotationFencedByAnInstall(t *testing.T) {
 	read := e.secretsSecret().ResourceVersion
 	e.r.APIReader = &listHook{Reader: testClient, after: func() {
 		e.installing(w.Name)
-		ok, err := secrets.FenceInstall(t.Context(), testClient, client.ObjectKeyFromObject(e.cluster()), read, w.Name+"@2026-11-29T20:00:00Z")
+		ok, err := secrets.FenceInstall(t.Context(), testClient, client.ObjectKeyFromObject(e.cluster()), read, w.Name, time.Now())
 		if err != nil || !ok {
 			t.Fatalf("FenceInstall = %v, %v", ok, err)
 		}
