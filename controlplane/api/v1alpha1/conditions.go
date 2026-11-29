@@ -219,6 +219,41 @@ const (
 	RemediatingInternalErrorReason = clusterv1.InternalErrorReason
 )
 
+// RotatingCondition reports whether a rotation of the cluster's CAs or keys runs: true from its
+// begin to its end, with what it waits for.
+const RotatingCondition = "Rotating"
+
+// Reasons for the Rotating condition.
+const (
+	// RotatingReason documents a rotation that moves on, or whose last step failed; the message
+	// says its phase or the error.
+	RotatingReason = "Rotating"
+	// RotationWaitingForProceedReason documents a rotation paused at a pause its entry's proceed
+	// does not pass; the message names the proceed that does.
+	RotationWaitingForProceedReason = "WaitingForProceed"
+	// RotationWaitingForNodesReason documents a rotation waiting for nodes to confirm its phase,
+	// for a Machine's install or for a control-plane Machine's deletion; the message names them.
+	RotationWaitingForNodesReason = "WaitingForNodes"
+	// RotationWaitingForGuardReason documents a rotation waiting before its finish, as for the
+	// cluster's token lifetime after the switch of the service-account key, by which every token of
+	// the old key has expired; the message says what for.
+	RotationWaitingForGuardReason = "WaitingForGuard"
+	// NotRotatingReason documents a control plane that runs no rotation; the message says what a
+	// rotation waiting to begin waits for.
+	NotRotatingReason = "NotRotating"
+)
+
+// CertificatesExpiringCondition reports whether a CA of the cluster's secrets is within its
+// warning window, a year before it expires or 18 months for the node CA, as chalkd reports it.
+// The message names each such CA, its date and the rotation that replaces it.
+const CertificatesExpiringCondition = "CertificatesExpiring"
+
+// Reasons for the CertificatesExpiring condition.
+const (
+	CertificatesExpiringReason    = "CertificatesExpiring"
+	CertificatesNotExpiringReason = "NotExpiring"
+)
+
 // Reasons of a control-plane Machine's OwnerRemediated condition, which a MachineHealthCheck
 // creates and the control plane sets while it remediates the Machine. They are the reasons Cluster
 // API's own control plane uses.

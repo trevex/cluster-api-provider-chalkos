@@ -76,6 +76,11 @@ type ChalkosControlPlaneTemplateResourceSpec struct {
 	// +optional
 	Remediation ChalkosControlPlaneRemediationSpec `json:"remediation,omitempty,omitzero"`
 
+	// RotationPolicy starts rotations of the CAs before they expire, as ChalkosControlPlaneSpec's
+	// does. The template has no rotations: those are operations on one cluster.
+	// +optional
+	RotationPolicy ChalkosControlPlaneRotationPolicy `json:"rotationPolicy,omitempty,omitzero"`
+
 	// Files are the cluster-wide chalkos config documents every node of the cluster gets (such as
 	// Flannel, Addon and Registry documents), together with the control planes' own Node fields.
 	// They must hold the Cluster document, which names the etcd, coredns, pause and flannel images;

@@ -35,7 +35,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 
-
 	bootstrapv1 "github.com/trevex/cluster-api-provider-chalkos/bootstrap/api/v1alpha1"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 )
@@ -634,5 +633,165 @@ func TestChalkosControlPlaneTemplate_Remediation(t *testing.T) {
 	}
 	if ptr.Deref(got.Spec.Template.Spec.Remediation.MaxRetry, 0) != 2 {
 		t.Errorf("template remediation %+v", got.Spec.Template.Spec.Remediation)
+	}
+}
+
+// rotationsCP is a valid ChalkosControlPlane with the rotations.
+func rotationsCP(fill byte, rs ...ChalkosControlPlaneRotation) *ChalkosControlPlane {
+	return &ChalkosControlPlane{
+		ObjectMeta: metav1.ObjectMeta{GenerateName: "rotations-", Namespace: "default"},
+		Spec:       ChalkosControlPlaneSpec{Version: "v1.33.0", Image: digestImage(fill), MachineTemplate: validMachineTemplate(), Rotations: rs},
+	}
+}
+
+// An entry of spec.rotations defaults proceed to accept; its id must be a DNS label that is not
+// the policy's, and the list holds at most 16 entries.
+func TestChalkosControlPlane_RotationsCreate(t *testing.T) {
+	ctx := t.Context()
+	many := make([]ChalkosControlPlaneRotation, 17)
+	for i := range many {
+		many[i] = ChalkosControlPlaneRotation{ID: fmt.Sprintf("r%d", i), Kind: RotateOSCA}
+	}
+	for _, c := range []struct {
+		name    string
+		rs      []ChalkosControlPlaneRotation
+		wantErr string
+	}{
+		{"one", []ChalkosControlPlaneRotation{{ID: "ca-2026", Kind: RotateKubernetesCA}}, ""},
+		{"policy id", []ChalkosControlPlaneRotation{{ID: "auto-os-ca-20261129", Kind: RotateOSCA}}, "rotation policy's"},
+		{"not a label", []ChalkosControlPlaneRotation{{ID: "CA_2026", Kind: RotateOSCA}}, "spec.rotations[0].id"},
+		{"unknown kind", []ChalkosControlPlaneRotation{{ID: "x", Kind: "tls"}}, "spec.rotations[0].kind"},
+		{"unknown proceed", []ChalkosControlPlaneRotation{{ID: "x", Kind: RotateOSCA, Proceed: "refresh"}}, "spec.rotations[0].proceed"},
+		{"duplicate id", []ChalkosControlPlaneRotation{{ID: "x", Kind: RotateOSCA}, {ID: "x", Kind: RotateNodeCA}}, "Duplicate value"},
+		{"seventeen", many, "must have at most 16 items"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cp := rotationsCP('1', c.rs...)
+			err := testClient.Create(ctx, cp)
+			if c.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), c.wantErr) {
+					t.Fatalf("create: %v, want an error naming %q", err, c.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := &ChalkosControlPlane{}
+			if err := testClient.Get(ctx, client.ObjectKeyFromObject(cp), got); err != nil {
+				t.Fatal(err)
+			}
+			if p := got.Spec.Rotations[0].Proceed; p != ProceedAccept {
+				t.Errorf("proceed %q, want the default accept", p)
+			}
+		})
+	}
+}
+
+// An entry keeps its kind, and its proceed only goes forward; entries may be added and removed.
+func TestChalkosControlPlane_RotationsUpdate(t *testing.T) {
+	ctx := t.Context()
+	for _, c := range []struct {
+		name    string
+		change  func(*[]ChalkosControlPlaneRotation)
+		wantErr string
+	}{
+		{"raise proceed", func(rs *[]ChalkosControlPlaneRotation) { (*rs)[0].Proceed = ProceedFinish }, ""},
+		{"keep proceed", func(rs *[]ChalkosControlPlaneRotation) { (*rs)[0].Proceed = ProceedSwitch }, ""},
+		{"lower proceed", func(rs *[]ChalkosControlPlaneRotation) { (*rs)[0].Proceed = ProceedAccept }, "cannot go back"},
+		{"unset proceed", func(rs *[]ChalkosControlPlaneRotation) { (*rs)[0].Proceed = "" }, "cannot go back"},
+		{"change kind", func(rs *[]ChalkosControlPlaneRotation) { (*rs)[0].Kind = RotateOSCA }, "kind cannot change"},
+		{"add one", func(rs *[]ChalkosControlPlaneRotation) {
+			*rs = append(*rs, ChalkosControlPlaneRotation{ID: "next", Kind: RotateOSCA})
+		}, ""},
+		{"remove it", func(rs *[]ChalkosControlPlaneRotation) { *rs = nil }, ""},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cp := rotationsCP('2', ChalkosControlPlaneRotation{ID: "ca-2026", Kind: RotateKubernetesCA, Proceed: ProceedSwitch})
+			if err := testClient.Create(ctx, cp); err != nil {
+				t.Fatal(err)
+			}
+			c.change(&cp.Spec.Rotations)
+			err := testClient.Update(ctx, cp)
+			if c.wantErr == "" && err != nil || c.wantErr != "" && (err == nil || !strings.Contains(err.Error(), c.wantErr)) {
+				t.Fatalf("update: %v, want an error naming %q", err, c.wantErr)
+			}
+		})
+	}
+}
+
+// spec.rotationPolicy.rotateBeforeSeconds lies between a day and three years.
+func TestChalkosControlPlane_RotationPolicy(t *testing.T) {
+	ctx := t.Context()
+	for _, c := range []struct {
+		name    string
+		seconds int32
+		wantErr bool
+	}{
+		{"a day", 24 * 3600, false},
+		{"a year", 365 * 24 * 3600, false},
+		{"three years", 3 * 365 * 24 * 3600, false},
+		{"an hour", 3600, true},
+		{"four years", 4 * 365 * 24 * 3600, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cp := rotationsCP('3')
+			cp.Spec.RotationPolicy.RotateBeforeSeconds = ptr.To(c.seconds)
+			if err := testClient.Create(ctx, cp); (err != nil) != c.wantErr {
+				t.Fatalf("create: %v, want an error: %v", err, c.wantErr)
+			}
+		})
+	}
+}
+
+// The status records the running rotation, the finished ones and the CAs' expiry.
+func TestChalkosControlPlane_RotationStatus(t *testing.T) {
+	ctx := t.Context()
+	cp := rotationsCP('4')
+	if err := testClient.Create(ctx, cp); err != nil {
+		t.Fatal(err)
+	}
+	at := metav1.NewTime(time.Now().Truncate(time.Second))
+	cp.Status.Rotation = &ChalkosControlPlaneRotationStatus{
+		ID: "ca-2026", Kind: RotateKubernetesCA, Phase: RotationPhaseAccept, Applied: ptr.To(true),
+		WaitingFor: "paused", StartedAt: at, Source: RotationSourceSpec,
+	}
+	cp.Status.Rotations = []RotationOutcome{{ID: "auto-os-ca-20261129", Kind: RotateOSCA, Source: RotationSourcePolicy, FinishedAt: at}}
+	cp.Status.Certificates = []CertificateStatus{{Name: "OS CA", NotAfter: at}}
+	if err := testClient.Status().Update(ctx, cp); err != nil {
+		t.Fatal(err)
+	}
+	got := &ChalkosControlPlane{}
+	if err := testClient.Get(ctx, client.ObjectKeyFromObject(cp), got); err != nil {
+		t.Fatal(err)
+	}
+	if r := got.Status.Rotation; r == nil || r.ID != "ca-2026" || !ptr.Deref(r.Applied, false) || !r.StartedAt.Equal(&at) {
+		t.Errorf("rotation %+v", r)
+	}
+	if len(got.Status.Rotations) != 1 || len(got.Status.Certificates) != 1 {
+		t.Errorf("rotations %+v, certificates %+v", got.Status.Rotations, got.Status.Certificates)
+	}
+}
+
+// A ClusterClass's template carries spec.rotationPolicy; rotations are each cluster's own.
+func TestChalkosControlPlaneTemplate_RotationPolicy(t *testing.T) {
+	ctx := t.Context()
+	tpl := &ChalkosControlPlaneTemplate{
+		ObjectMeta: metav1.ObjectMeta{GenerateName: "rotations-", Namespace: "default"},
+		Spec: ChalkosControlPlaneTemplateSpec{Template: ChalkosControlPlaneTemplateResource{
+			Spec: ChalkosControlPlaneTemplateResourceSpec{
+				RotationPolicy: ChalkosControlPlaneRotationPolicy{RotateBeforeSeconds: ptr.To[int32](365 * 24 * 3600)},
+			},
+		}},
+	}
+	if err := testClient.Create(ctx, tpl); err != nil {
+		t.Fatal(err)
+	}
+	got := &ChalkosControlPlaneTemplate{}
+	if err := testClient.Get(ctx, client.ObjectKeyFromObject(tpl), got); err != nil {
+		t.Fatal(err)
+	}
+	if ptr.Deref(got.Spec.Template.Spec.RotationPolicy.RotateBeforeSeconds, 0) != 365*24*3600 {
+		t.Errorf("template policy %+v", got.Spec.Template.Spec.RotationPolicy)
 	}
 }

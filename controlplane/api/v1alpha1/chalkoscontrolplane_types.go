@@ -98,6 +98,20 @@ type ChalkosControlPlaneSpec struct {
 	// +optional
 	Remediation ChalkosControlPlaneRemediationSpec `json:"remediation,omitempty,omitzero"`
 
+	// Rotations are rotations of the cluster's CAs and keys, run one at a time in list order: the
+	// first entry whose id status.rotations does not record as finished runs next. A rotation
+	// cannot be stopped once it began; removing its entry only keeps it at its next pause.
+	// +optional
+	// +listType=map
+	// +listMapKey=id
+	// +kubebuilder:validation:MaxItems=16
+	Rotations []ChalkosControlPlaneRotation `json:"rotations,omitempty"`
+
+	// RotationPolicy starts rotations of the CAs before they expire, while no entry of rotations
+	// waits to run.
+	// +optional
+	RotationPolicy ChalkosControlPlaneRotationPolicy `json:"rotationPolicy,omitempty,omitzero"`
+
 	// Files are the cluster-wide chalkos config documents every node of the cluster gets (such as
 	// Flannel, Addon and Registry documents), together with the control planes' own Node fields.
 	// They must hold the Cluster document, which names the etcd, coredns, pause and flannel images;
@@ -231,6 +245,165 @@ type ChalkosControlPlaneRemediationSpec struct {
 	MinHealthyPeriodSeconds *int32 `json:"minHealthyPeriodSeconds,omitempty"`
 }
 
+// RotationKind names what a rotation replaces, as chalkctl rotate names it.
+// +kubebuilder:validation:Enum=os-ca;node-ca;kubernetes-ca;service-account-key;encryption-key
+type RotationKind string
+
+// The kinds of rotation.
+const (
+	// RotateOSCA replaces the OS CA, which issues the admin certificates and the node CA, and with
+	// it the node CA.
+	RotateOSCA RotationKind = "os-ca"
+	// RotateNodeCA replaces the node CA, which issues the nodes' certificates.
+	RotateNodeCA RotationKind = "node-ca"
+	// RotateKubernetesCA replaces the Kubernetes, front-proxy, etcd and kubelet serving CAs.
+	RotateKubernetesCA RotationKind = "kubernetes-ca"
+	// RotateServiceAccountKey replaces the key that signs service-account tokens.
+	RotateServiceAccountKey RotationKind = "service-account-key"
+	// RotateEncryptionKey replaces the key the API server encrypts Secrets in etcd with.
+	RotateEncryptionKey RotationKind = "encryption-key"
+)
+
+// RotationProceed is how far a rotation may go past the pauses its kind asks for.
+// +kubebuilder:validation:Enum=accept;switch;finish
+type RotationProceed string
+
+const (
+	// ProceedAccept stops at the first pause: after the accept phase where the kind pauses there,
+	// such as the OS CA's and the Kubernetes CAs', else after the refresh.
+	ProceedAccept RotationProceed = "accept"
+	// ProceedSwitch goes past the pause after the accept phase and stops after the refresh.
+	ProceedSwitch RotationProceed = "switch"
+	// ProceedFinish goes past every pause, to the end of the finish.
+	ProceedFinish RotationProceed = "finish"
+)
+
+// RotationPhase is a phase of a rotation, in order: accept makes every node trust the new value
+// besides the old one, switch issues or signs with the new value, refresh issues again what the
+// old value issued, finish removes the old value.
+// +kubebuilder:validation:Enum=accept;switch;refresh;finish
+type RotationPhase string
+
+const (
+	RotationPhaseAccept  RotationPhase = "accept"
+	RotationPhaseSwitch  RotationPhase = "switch"
+	RotationPhaseRefresh RotationPhase = "refresh"
+	RotationPhaseFinish  RotationPhase = "finish"
+)
+
+// RotationSource says what started a rotation.
+// +kubebuilder:validation:Enum=spec;policy
+type RotationSource string
+
+const (
+	// RotationSourceSpec is a rotation an entry of spec.rotations asks for.
+	RotationSourceSpec RotationSource = "spec"
+	// RotationSourcePolicy is a rotation spec.rotationPolicy started.
+	RotationSourcePolicy RotationSource = "policy"
+)
+
+// PolicyRotationPrefix begins the id of every rotation the rotation policy starts:
+// auto-<kind>-<date>, the date it started on in UTC as YYYYMMDD. An entry of spec.rotations may
+// not use it.
+const PolicyRotationPrefix = "auto-"
+
+// ChalkosControlPlaneRotation is a rotation of the cluster's CAs or keys that the user asks for.
+// +kubebuilder:validation:XValidation:rule="self.kind == oldSelf.kind",message="a rotation's kind cannot change; give a rotation of another kind its own id"
+// +kubebuilder:validation:XValidation:rule="{'accept': 0, 'switch': 1, 'finish': 2}[self.?proceed.orValue('accept')] >= {'accept': 0, 'switch': 1, 'finish': 2}[oldSelf.?proceed.orValue('accept')]",message="a rotation's proceed cannot go back: the pauses it passed stay passed"
+type ChalkosControlPlaneRotation struct {
+	// ID names the rotation. A rotation whose ID status.rotations records as finished never runs
+	// again, so the entry may stay in the list, as in git. IDs beginning with auto- are the
+	// rotation policy's.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?$`
+	// +kubebuilder:validation:XValidation:rule="!self.startsWith('auto-')",message="ids beginning with auto- are the rotation policy's"
+	ID string `json:"id,omitempty"`
+
+	// Kind is what the rotation replaces. It cannot change once set.
+	// +required
+	Kind RotationKind `json:"kind,omitempty"`
+
+	// Proceed is how far the rotation may go past the pauses its kind asks for, in which the
+	// operator acts before it goes on: issue client files, images or kubeconfigs from the new
+	// values, or restart workloads that hold the old ones. It defaults to accept and can only be
+	// raised.
+	// +optional
+	// +kubebuilder:default=accept
+	Proceed RotationProceed `json:"proceed,omitempty"`
+}
+
+// ChalkosControlPlaneRotationPolicy starts rotations of the cluster's CAs before they expire.
+// +kubebuilder:validation:MinProperties=1
+type ChalkosControlPlaneRotationPolicy struct {
+	// RotateBeforeSeconds starts a rotation of a CA once it expires within this many seconds, with
+	// proceed finish: it skips the pauses in which the operator acts on the new values. Unset, no
+	// rotation starts by itself. It must lie between a day and three years, less than the node CA's
+	// five years of validity, so a CA a rotation just made is never due at once.
+	// +optional
+	// +kubebuilder:validation:Minimum=86400
+	// +kubebuilder:validation:Maximum=94608000
+	RotateBeforeSeconds *int32 `json:"rotateBeforeSeconds,omitempty"`
+}
+
+// ChalkosControlPlaneRotationStatus is the rotation that runs.
+type ChalkosControlPlaneRotationStatus struct {
+	// ID is the rotation's id: an entry's of spec.rotations, or auto-<kind>-<date> for one the
+	// rotation policy started.
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	ID string `json:"id,omitempty"`
+	// Kind is what the rotation replaces.
+	// +required
+	Kind RotationKind `json:"kind,omitempty"`
+	// Phase is the phase the rotation is in.
+	// +required
+	Phase RotationPhase `json:"phase,omitempty"`
+	// Applied is true once every node confirmed the phase.
+	// +optional
+	Applied *bool `json:"applied,omitempty"`
+	// WaitingFor is what keeps the rotation from moving on, as the Rotating condition says it;
+	// empty when nothing does.
+	// +optional
+	// +kubebuilder:validation:MaxLength=1024
+	WaitingFor string `json:"waitingFor,omitempty"`
+	// StartedAt is when the rotation began.
+	// +required
+	StartedAt metav1.Time `json:"startedAt,omitempty,omitzero"`
+	// Source says what started the rotation.
+	// +required
+	Source RotationSource `json:"source,omitempty"`
+}
+
+// RotationOutcome is a rotation the control plane finished.
+type RotationOutcome struct {
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	ID string `json:"id,omitempty"`
+	// +required
+	Kind RotationKind `json:"kind,omitempty"`
+	// +required
+	Source RotationSource `json:"source,omitempty"`
+	// FinishedAt is when the rotation ended.
+	// +required
+	FinishedAt metav1.Time `json:"finishedAt,omitempty,omitzero"`
+}
+
+// CertificateStatus is when a CA of the cluster's secrets expires.
+type CertificateStatus struct {
+	// Name is the CA's, as a node's status names it, such as "OS CA" or "etcd CA".
+	// +required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=64
+	Name string `json:"name,omitempty"`
+	// NotAfter is when the CA expires.
+	// +required
+	NotAfter metav1.Time `json:"notAfter,omitempty,omitzero"`
+}
+
 // ChalkosControlPlaneStatus is how far the cluster's control plane got.
 type ChalkosControlPlaneStatus struct {
 	// Selector is the label selector, in string format, that the scale subresource and tools
@@ -312,9 +485,30 @@ type ChalkosControlPlaneStatus struct {
 	// +optional
 	LastRemediation LastRemediationStatus `json:"lastRemediation,omitempty,omitzero"`
 
+	// Rotation is the rotation that runs, as the cluster's secrets Secret records it; unset while
+	// none does.
+	// +optional
+	Rotation *ChalkosControlPlaneRotationStatus `json:"rotation,omitempty"`
+
+	// Rotations are the last 16 rotations the control plane finished, the newest last, as the
+	// cluster's secrets Secret records them. A rotation of an id listed here never runs again.
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=16
+	Rotations []RotationOutcome `json:"rotations,omitempty"`
+
+	// Certificates are when the CAs of the cluster's secrets expire: the OS CA, the node CA, then
+	// the Kubernetes, front-proxy, etcd and kubelet serving CAs.
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=16
+	Certificates []CertificateStatus `json:"certificates,omitempty"`
+
 	// Conditions are the ChalkosControlPlane's current observations. Known condition types are
 	// Available, Initialized, MachinesReady, ScalingUp, ScalingDown, RollingOut, Remediating,
-	// EtcdClusterHealthy, ControlPlaneComponentsHealthy, Deleting and Paused.
+	// Rotating, CertificatesExpiring, EtcdClusterHealthy, ControlPlaneComponentsHealthy, Deleting
+	// and Paused.
 	// +optional
 	// +listType=map
 	// +listMapKey=type
