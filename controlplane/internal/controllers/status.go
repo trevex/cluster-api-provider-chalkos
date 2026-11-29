@@ -47,6 +47,12 @@ func setStatus(s *scope) {
 		s.notInitialized(controlplanev1.NotInitializedReason, "The control plane is not initialized yet")
 	}
 	setDeleting(s)
+	switch {
+	case s.rotating != nil:
+		conditions.Set(s.cp, *s.rotating)
+	case !conditions.Has(s.cp, controlplanev1.RotatingCondition):
+		conditions.Set(s.cp, metav1.Condition{Type: controlplanev1.RotatingCondition, Status: metav1.ConditionFalse, Reason: controlplanev1.NotRotatingReason})
+	}
 	if !s.listed {
 		return
 	}

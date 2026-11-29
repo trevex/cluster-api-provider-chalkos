@@ -73,3 +73,13 @@ func chooseRotation(cp *controlplanev1.ChalkosControlPlane, rec secrets.Record, 
 	}
 	return nil, false
 }
+
+// specIDs are the ids of spec.rotations, which trimming the record's outcomes keeps, so that an
+// entry that finished never runs again while it stays in the list.
+func specIDs(cp *controlplanev1.ChalkosControlPlane) []string {
+	ids := make([]string, 0, len(cp.Spec.Rotations))
+	for _, e := range cp.Spec.Rotations {
+		ids = append(ids, e.ID)
+	}
+	return ids
+}

@@ -67,6 +67,9 @@ func TestChooseRotation(t *testing.T) {
 			rec:  secrets.Record{Running: &secrets.Running{ID: "auto-kubernetes-ca-20261129", Kind: clustersecrets.RotateKubernetesCA, Source: "policy"}},
 			want: &rotationChoice{id: "auto-kubernetes-ca-20261129", kind: clustersecrets.RotateKubernetesCA, source: controlplanev1.RotationSourcePolicy, proceed: rotation.ProceedFinish}},
 		{name: "a rotation the provider did not begin", cp: withRotations(ca), rot: running, foreign: true},
+		{name: "a rotation of the running one's kind begun since", cp: withRotations(ca), foreign: true,
+			rot: &clustersecrets.Rotation{Kind: clustersecrets.RotateKubernetesCA, Phase: clustersecrets.PhaseAccept, Begun: time.Unix(1700000000, 0)},
+			rec: secrets.Record{Running: &secrets.Running{ID: "ca", Kind: clustersecrets.RotateKubernetesCA, Source: "spec", Begun: time.Unix(1600000000, 0)}}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			got, foreign := chooseRotation(c.cp, c.rec, c.rot)

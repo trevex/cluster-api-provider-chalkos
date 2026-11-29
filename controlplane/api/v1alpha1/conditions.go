@@ -241,6 +241,9 @@ const (
 	// NotRotatingReason documents a control plane that runs no rotation; the message says what a
 	// rotation waiting to begin waits for.
 	NotRotatingReason = "NotRotating"
+	// RotatingInternalErrorReason documents a rotation step that could not run, as when a
+	// Machine's documents could not be built; the message says why.
+	RotatingInternalErrorReason = clusterv1.InternalErrorReason
 )
 
 // CertificatesExpiringCondition reports whether a CA of the cluster's secrets is within its

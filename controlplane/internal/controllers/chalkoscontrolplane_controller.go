@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	"connectrpc.com/connect/v2"
@@ -32,6 +33,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	kerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/clock"
@@ -56,6 +58,7 @@ import (
 	kubernetesv1 "github.com/trevex/chalkos/pkg/api/kubernetes/v1"
 	"github.com/trevex/chalkos/pkg/clustersecrets"
 	sdkkubernetes "github.com/trevex/chalkos/pkg/sdk/layers/kubernetes"
+	"github.com/trevex/chalkos/pkg/sdk/rotation"
 
 	bootstrapv1 "github.com/trevex/cluster-api-provider-chalkos/bootstrap/api/v1alpha1"
 	controlplanev1 "github.com/trevex/cluster-api-provider-chalkos/controlplane/api/v1alpha1"
@@ -109,6 +112,13 @@ type ChalkosControlPlaneReconciler struct {
 	// artifacts holds the images read before and their contracts, which default
 	// status.observedFiles and mark the fields the guard compares.
 	artifacts images.Cache
+
+	// driversMu guards drivers.
+	driversMu sync.Mutex
+	// drivers are the rotation drivers, one per Cluster by its UID, kept across reconciles so that
+	// a step neither sends a node a delivery it still applies nor repeats a line. A Driver serves
+	// one cluster and is never shared; one dropped, as after a restart, costs no progress.
+	drivers map[types.UID]*rotation.Driver
 }
 
 // +kubebuilder:rbac:groups=controlplane.cluster.x-k8s.io,resources=chalkoscontrolplanes,verbs=get;list;watch;update;patch
@@ -186,12 +196,16 @@ func (r *ChalkosControlPlaneReconciler) Reconcile(ctx context.Context, req ctrl.
 		conditionlog.Changes(ctrl.LoggerFrom(ctx), before, cp.Status.Conditions,
 			controlplanev1.InitializedCondition, controlplanev1.AvailableCondition,
 			controlplanev1.ScalingUpCondition, controlplanev1.MachinesReadyCondition,
-			controlplanev1.ScalingDownCondition, controlplanev1.RollingOutCondition, controlplanev1.RemediatingCondition, controlplanev1.EtcdClusterHealthyCondition,
+			controlplanev1.ScalingDownCondition, controlplanev1.RollingOutCondition, controlplanev1.RemediatingCondition, controlplanev1.RotatingCondition, controlplanev1.EtcdClusterHealthyCondition,
 			controlplanev1.ControlPlaneComponentsHealthyCondition, controlplanev1.DeletingCondition)
 		if err := s.patch(ctx); err != nil {
 			rerr = kerrors.NewAggregate([]error{rerr, err})
 		}
 	}()
+	if !cp.DeletionTimestamp.IsZero() || !cluster.DeletionTimestamp.IsZero() {
+		// No rotation runs on a control plane or Cluster that is being deleted.
+		r.forgetDriver(cluster.UID)
+	}
 	if !cp.DeletionTimestamp.IsZero() {
 		return r.reconcileDelete(ctx, s)
 	}
@@ -245,6 +259,9 @@ type scope struct {
 	// imageWaiting is why status.observedFiles is not recorded yet, as while the image cannot be
 	// read; empty when nothing.
 	imageWaiting string
+	// rotating is the Rotating condition the rotation step set; nil when it did not run, which
+	// keeps the condition as it is.
+	rotating *metav1.Condition
 }
 
 // nodeStatus is a node's answer to KubernetesStatus.
@@ -266,7 +283,7 @@ func (s *scope) patch(ctx context.Context) error {
 		patch.WithOwnedConditions{Conditions: []string{
 			controlplanev1.AvailableCondition, controlplanev1.InitializedCondition,
 			controlplanev1.MachinesReadyCondition, controlplanev1.ScalingUpCondition,
-			controlplanev1.ScalingDownCondition, controlplanev1.RollingOutCondition, controlplanev1.RemediatingCondition,
+			controlplanev1.ScalingDownCondition, controlplanev1.RollingOutCondition, controlplanev1.RemediatingCondition, controlplanev1.RotatingCondition,
 			controlplanev1.EtcdClusterHealthyCondition, controlplanev1.ControlPlaneComponentsHealthyCondition, controlplanev1.DeletingCondition,
 		}},
 		patch.WithStatusObservedGeneration{})
@@ -385,7 +402,11 @@ func (r *ChalkosControlPlaneReconciler) reconcile(ctx context.Context, s *scope)
 		return ctrl.Result{}, err
 	}
 	res = earliest(earliest(earliest(res, down), roll), earliest(guarded, earliest(r.untilRolloutAfter(s), r.observeFiles(ctx, s))))
-	res = earliest(earliest(earliest(res, health), orphan), remediation)
+	rotate, sec, err := r.reconcileRotation(ctx, s, sec)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	res = earliest(earliest(earliest(earliest(res, health), orphan), remediation), rotate)
 	if !s.initialized() {
 		return res, nil
 	}
