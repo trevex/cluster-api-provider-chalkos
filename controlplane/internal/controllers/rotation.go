@@ -78,6 +78,8 @@ func (r *ChalkosControlPlaneReconciler) reconcileRotation(ctx context.Context, s
 	}
 	log := ctrl.LoggerFrom(ctx)
 	store := secrets.NewStore(uncached{Client: r.Client, reader: r.APIReader}, client.ObjectKeyFromObject(s.cluster), r.clock().Now)
+	// Keep is set before Settle, which may trim the outcomes too.
+	store.Keep = specIDs(s.cp)
 	if _, _, err := store.Load(ctx); err != nil {
 		return ctrl.Result{}, sec, err
 	}
@@ -150,7 +152,6 @@ func (r *ChalkosControlPlaneReconciler) reconcileRotation(ctx context.Context, s
 	}
 
 	store.Next = secrets.Running{ID: c.id, Kind: c.kind, Source: string(c.source)}
-	store.Keep = specIDs(s.cp)
 	// Nothing after this step creates or deletes a Machine; the mark keeps it so should the steps be
 	// reordered.
 	s.stepped = true

@@ -19,7 +19,10 @@ package controllers
 import (
 	"context"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -784,5 +787,62 @@ func TestKubeconfigFollowsTheKubernetesCAs(t *testing.T) {
 	}
 	if bundle, _ := e.kubeconfigOf(); strings.Count(bundle, "BEGIN CERTIFICATE") != 1 {
 		t.Errorf("after the finish the kubeconfig trusts %d CAs, want the new alone", strings.Count(bundle, "BEGIN CERTIFICATE"))
+	}
+}
+
+// A rotation that ends outside the provider while the record holds 16 outcomes drops the oldest outcome
+// that names no entry of spec.rotations, a policy's, and keeps those of the entries, so none of
+// them begins again.
+func TestSettleKeepsTheSpecOutcomes(t *testing.T) {
+	e := newEnv(t, 1, true)
+	e.rotating(1)
+	paused := caRotation
+	paused.Proceed = controlplanev1.ProceedAccept
+	rs := []controlplanev1.ChalkosControlPlaneRotation{paused}
+	var outcomes []secrets.Outcome
+	for i := range 15 {
+		id := fmt.Sprintf("s%d", i)
+		rs = append(rs, controlplanev1.ChalkosControlPlaneRotation{ID: id, Kind: controlplanev1.RotateNodeCA, Proceed: controlplanev1.ProceedFinish})
+		outcomes = append(outcomes, secrets.Outcome{ID: id, Kind: clustersecrets.RotateNodeCA, Source: string(controlplanev1.RotationSourceSpec), FinishedAt: time.Now().UTC().Truncate(time.Second)})
+		if i == 0 {
+			outcomes = append(outcomes, secrets.Outcome{ID: "auto-node-ca-20260101", Kind: clustersecrets.RotateNodeCA, Source: string(controlplanev1.RotationSourcePolicy), FinishedAt: time.Now().UTC().Truncate(time.Second)})
+		}
+	}
+	s := e.secrets()
+	e.setRotations(paused)
+	e.mustReconcile()
+	if e.secrets().Rotation == nil {
+		t.Fatal("the rotation did not begin")
+	}
+	// The record holds 15 outcomes besides the running rotation, which another client then ends,
+	// beginning one of the same kind.
+	rec := e.record()
+	rec.Outcomes = outcomes
+	data, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sec := e.secretsSecret()
+	sec.Annotations[secrets.RecordAnnotation] = string(data)
+	if err := testClient.Update(t.Context(), sec); err != nil {
+		t.Fatal(err)
+	}
+	e.setRotations(rs...)
+	if err := s.BeginRotation(clustersecrets.RotateKubernetesCA, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	e.writeSecrets(s)
+
+	e.mustReconcile()
+	got := e.record()
+	var ids []string
+	for _, o := range got.Outcomes {
+		ids = append(ids, o.ID)
+	}
+	if len(ids) != secrets.MaxOutcomes || slices.Contains(ids, "auto-node-ca-20260101") || !slices.Contains(ids, "s0") || !slices.Contains(ids, "ca") {
+		t.Fatalf("outcomes %v, want s0 to s14 and ca without the policy's", ids)
+	}
+	if got.Running != nil {
+		t.Errorf("the record names %+v running after the settle, want none", got.Running)
 	}
 }
