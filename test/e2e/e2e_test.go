@@ -66,17 +66,20 @@ func TestLab(t *testing.T) {
 	t.Logf("both nodes are Ready after %s", since(start))
 
 	// 3. The bootstrap provider reports each machine installed, with the fingerprint it trusted in
-	// maintenance mode and the image's root hash.
+	// maintenance mode and the image's root hash. A node can be Ready before the bootstrap
+	// provider's next look at it records it installed: it looks every 15 seconds while the machine
+	// reboots into its install.
 	for _, m := range machines {
-		var cfg bootstrapv1.ChalkosConfig
-		if err := l.c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: m.Spec.Bootstrap.ConfigRef.Name}, &cfg); err != nil {
-			t.Fatal(err)
-		}
-		st := cfg.Status
-		if !ptr.Deref(st.Installed, false) || len(st.MaintenanceFingerprints) == 0 || st.ImageRootHash == "" {
-			t.Errorf("the ChalkosConfig %s: installed %v, %d maintenance fingerprints, image root hash %q; want installed, at least one fingerprint and a root hash",
-				cfg.Name, ptr.Deref(st.Installed, false), len(st.MaintenanceFingerprints), st.ImageRootHash)
-		}
+		name := m.Spec.Bootstrap.ConfigRef.Name
+		l.waitFor(ctx, "the ChalkosConfig "+name+" to report its machine installed", 2*time.Minute, func(ctx context.Context) (bool, string, error) {
+			var cfg bootstrapv1.ChalkosConfig
+			if err := l.c.Get(ctx, client.ObjectKey{Namespace: namespace, Name: name}, &cfg); err != nil {
+				return false, "", err
+			}
+			st := cfg.Status
+			return ptr.Deref(st.Installed, false) && len(st.MaintenanceFingerprints) > 0 && st.ImageRootHash != "",
+				fmt.Sprintf("installed %v, %d maintenance fingerprints, image root hash %q", ptr.Deref(st.Installed, false), len(st.MaintenanceFingerprints), st.ImageRootHash), nil
+		})
 	}
 
 	// 4. The kubeconfig's client certificate expires within its TTL. The control plane is read
