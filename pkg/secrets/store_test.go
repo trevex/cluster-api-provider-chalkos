@@ -406,3 +406,57 @@ func TestStoreSettleFails(t *testing.T) {
 		t.Error("the failed settle changed the Store's record")
 	}
 }
+
+// FenceInstall writes its annotation, and only that, while the Secret is at the version given,
+// which moves the Secret on; at another version it writes nothing and reports the change.
+func TestFenceInstall(t *testing.T) {
+	ctx := context.Background()
+	st, c := newStore(t, time.Now())
+	st.Next = secrets.Running{ID: "nc", Kind: clustersecrets.RotateNodeCA, Source: "spec"}
+	if err := step(t, st, begin(t, clustersecrets.RotateNodeCA, time.Now())); err != nil {
+		t.Fatal(err)
+	}
+	before := secret(t, c)
+	ok, err := secrets.FenceInstall(ctx, c, cluster, before.ResourceVersion, "w1@2026-11-29T20:00:00Z")
+	if err != nil || !ok {
+		t.Fatalf("FenceInstall = %v, %v; want fenced", ok, err)
+	}
+	after := secret(t, c)
+	if after.ResourceVersion == before.ResourceVersion || after.Annotations[secrets.InstallAnnotation] != "w1@2026-11-29T20:00:00Z" {
+		t.Errorf("version %s → %s, annotation %q", before.ResourceVersion, after.ResourceVersion, after.Annotations[secrets.InstallAnnotation])
+	}
+	if after.Annotations[secrets.RecordAnnotation] != before.Annotations[secrets.RecordAnnotation] || string(after.Data[secrets.Key]) != string(before.Data[secrets.Key]) {
+		t.Error("the fence changed the record or the secrets")
+	}
+	ok, err = secrets.FenceInstall(ctx, c, cluster, before.ResourceVersion, "w2@2026-11-29T20:01:00Z")
+	if err != nil || ok {
+		t.Fatalf("FenceInstall at the old version = %v, %v; want not fenced", ok, err)
+	}
+	if got := secret(t, c); got.ResourceVersion != after.ResourceVersion {
+		t.Error("a refused fence wrote the Secret")
+	}
+}
+
+// A pinned Store refuses a Load once another writer, such as an install's fence, moved the Secret
+// on from the pinned version; its own saves move the pin along.
+func TestStorePin(t *testing.T) {
+	ctx := context.Background()
+	st, c := newStore(t, time.Now())
+	if _, _, err := st.Load(ctx); err != nil {
+		t.Fatal(err)
+	}
+	st.Pin()
+	st.Next = secrets.Running{ID: "nc", Kind: clustersecrets.RotateNodeCA, Source: "spec"}
+	if err := step(t, st, begin(t, clustersecrets.RotateNodeCA, time.Now())); err != nil {
+		t.Fatalf("a step after the pin: %v", err)
+	}
+	if _, _, err := st.Load(ctx); err != nil {
+		t.Fatalf("a Load after the Store's own save: %v", err)
+	}
+	if ok, err := secrets.FenceInstall(ctx, c, cluster, secret(t, c).ResourceVersion, "w1@2026-11-29T20:00:00Z"); err != nil || !ok {
+		t.Fatalf("FenceInstall = %v, %v", ok, err)
+	}
+	if _, _, err := st.Load(ctx); !errors.Is(err, rotation.ErrConflict) {
+		t.Fatalf("a Load after the fence: %v, want ErrConflict", err)
+	}
+}

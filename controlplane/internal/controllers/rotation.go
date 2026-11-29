@@ -66,12 +66,13 @@ const rotationTimeout = 5 * time.Minute
 // Cluster, and returns the secrets as stored after it, for the steps that follow.
 // It does not run before the control plane is initialized, nor in a pass that took another step,
 // and waits while a control-plane Machine is being deleted or the bootstrap provider reports an
-// install running, which narrows the window in which a node is installed from the secrets of just
-// before a phase changes; the driver converging a node that joins mid-phase is what makes such a
-// node safe. It also waits for an installed Machine without an InternalIP or whose ChalkosConfig
-// is gone, rather than leaving it out. A rotation the provider did not begin, as one chalkctl
-// began, is reported and never stepped. It mirrors the record the secrets Secret holds into
-// status.rotation and status.rotations.
+// install running. An install fences the secrets Secret as it begins (secrets.FenceInstall), and
+// the Step runs on the Secret at the version the Machines were listed at (Store.Pin), so a Step
+// either sees the install running or fails with ErrConflict: no node installs from the secrets of
+// before a phase the Step saves. It also waits for an installed Machine without an InternalIP or
+// whose ChalkosConfig is gone, rather than leaving it out. A rotation the provider did not begin,
+// as one chalkctl began, is reported and never stepped. It mirrors the record the secrets Secret
+// holds into status.rotation and status.rotations.
 func (r *ChalkosControlPlaneReconciler) reconcileRotation(ctx context.Context, s *scope, sec clustersecrets.Secrets) (ctrl.Result, clustersecrets.Secrets, error) {
 	if !s.initialized() || s.stepped {
 		return ctrl.Result{}, sec, nil
@@ -91,6 +92,10 @@ func (r *ChalkosControlPlaneReconciler) reconcileRotation(ctx context.Context, s
 	case settled:
 		log.Info("Recorded the rotation that ended outside the provider as finished")
 	}
+	// rotationNodes lists the Machines below at the version pinned here. An install that begins
+	// meanwhile moves the Secret on (secrets.FenceInstall), so the Step fails with ErrConflict
+	// rather than leave out a Machine that installs from the secrets of before it.
+	store.Pin()
 	loaded, err := store.Secrets()
 	if err != nil {
 		return ctrl.Result{}, sec, err

@@ -47,8 +47,8 @@ func Get(ctx context.Context, c client.Reader, cluster client.ObjectKey) (s clus
 	return s, ok, err
 }
 
-// GetVersion is Get that also returns the Secret's resourceVersion, which tells a later read
-// whether the secrets changed since.
+// GetVersion is Get that also returns the Secret's resourceVersion, at which FenceInstall checks
+// that the secrets did not change since.
 func GetVersion(ctx context.Context, c client.Reader, cluster client.ObjectKey) (s clustersecrets.Secrets, version string, ok bool, err error) {
 	var secret corev1.Secret
 	err = c.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: Name(cluster.Name)}, &secret)

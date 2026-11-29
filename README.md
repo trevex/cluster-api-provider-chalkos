@@ -643,12 +643,17 @@ target management cluster goes on from there.
 
 Machines are created, replaced and deleted while a rotation runs. A new Machine installs with the
 trust of the current phase, and the rotation's next step brings its node up to everything the
-rotation established before the phase counts as applied. The bootstrap provider reads the secrets
-Secret again right before an install and starts over when it changed, which narrows the window in
-which a node installs from the secrets of before a phase change. A rotation step never shares a
-reconcile with the creation or deletion of a Machine, and it waits while a control-plane Machine is
-being deleted or an install runs. A node that still installed from older secrets is brought up to
-the current phase by the rotation's next step, like any node that joins during a rotation.
+rotation established before the phase counts as applied. A rotation step waits while a
+control-plane Machine is being deleted or an install runs, and never shares a reconcile with the
+creation or deletion of a Machine.
+
+No node installs from the secrets of before a phase change. Right before an install, the bootstrap
+provider reports it running in the ChalkosConfig's `Installed` condition (`InstallRunning`). It
+then sets the annotation `bootstrap.cluster.x-k8s.io/chalkos-install` on the secrets Secret, on
+condition that the Secret has not changed since it read the secrets, and builds the install again
+when it has. The annotation moves the Secret's resourceVersion. A rotation step that listed the
+Machines before the install began therefore fails with a conflict before it saves anything, and
+the next step sees the install and waits for it.
 
 A Machine whose node does not answer holds the rotation, named under `WaitingForNodes`. A
 MachineHealthCheck may replace it, and the replacement joins the rotation.
@@ -864,9 +869,10 @@ active manager per management cluster: with more than one replica, keep leader e
 released manifests do with `--leader-elect`. Two managers that write one cluster's secrets are not
 supported.
 
-Both managers read and create Secrets, and the control-plane manager also updates them. Their
-ClusterRoles grant this in every namespace. `--namespace` limits the objects a manager reconciles
-to one namespace, but not what its ClusterRole grants.
+Both managers read and create Secrets. The control-plane manager also updates them, and the
+bootstrap manager patches the annotation `bootstrap.cluster.x-k8s.io/chalkos-install` on the
+secrets Secret. Their ClusterRoles grant this in every namespace. `--namespace` limits the objects
+a manager reconciles to one namespace, but not what its ClusterRole grants.
 
 ## Building a local provider repository
 

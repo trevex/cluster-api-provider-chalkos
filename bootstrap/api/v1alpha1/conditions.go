@@ -55,7 +55,9 @@ const (
 	// InstallRunningReason documents a ChalkosConfig whose install was built from the cluster's
 	// secrets and runs: from right before the install is sent until the machine answers as its
 	// node, or the install fails or is refused. The control-plane provider steps no rotation
-	// meanwhile, since the install holds the secrets as they were when it was built.
+	// meanwhile, since the install holds the secrets as they were when it was built. Right after
+	// setting it, the controller fences the secrets Secret (secrets.FenceInstall), so a rotation
+	// step that listed the Machines before fails with a conflict rather than save.
 	InstallRunningReason = "InstallRunning"
 
 	// ConfigRefusedReason documents a ChalkosConfig whose documents were refused: by the

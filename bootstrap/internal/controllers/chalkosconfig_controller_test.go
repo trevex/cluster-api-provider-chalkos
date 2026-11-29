@@ -427,7 +427,8 @@ func (c *changingSecrets) Get(ctx context.Context, key client.ObjectKey, obj cli
 }
 
 // A machine is not installed from secrets that a rotation changed after the reconcile read them:
-// the pass installs nothing and the next, at once, installs with the secrets as they are now.
+// the pass installs nothing and the next, at once, installs with the secrets as they are now, after
+// it fenced the secrets Secret with the ChalkosConfig's name.
 func TestInstallsWithTheSecretsOfNow(t *testing.T) {
 	e := newEnv(t, false, kubernetestest.Image)
 	e.machine("cp-1", true, addr)
@@ -462,6 +463,13 @@ func TestInstallsWithTheSecretsOfNow(t *testing.T) {
 	wantReason(t, e.config("cp-1"), metav1.ConditionFalse, bootstrapv1.InstallRunningReason)
 	if rot := e.installs(addr)[0].Secrets.Rotation; rot == nil || rot.Kind != clustersecrets.RotateNodeCA {
 		t.Errorf("installed with the rotation %v, want the node CA's begun since the first read", rot)
+	}
+	var secret corev1.Secret
+	if err := testClient.Get(e.ctx, key, &secret); err != nil {
+		t.Fatal(err)
+	}
+	if v := secret.Annotations[secrets.InstallAnnotation]; !strings.HasPrefix(v, "cp-1@") {
+		t.Errorf("the install fenced the secrets Secret with %q, want cp-1@<time>", v)
 	}
 }
 

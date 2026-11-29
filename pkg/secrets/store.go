@@ -25,6 +25,8 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/trevex/chalkos/pkg/clustersecrets"
@@ -41,6 +43,36 @@ const RecordAnnotation = "controlplane.cluster.x-k8s.io/chalkos-rotations"
 
 // MaxOutcomes is how many finished rotations a Record keeps.
 const MaxOutcomes = 16
+
+// InstallAnnotation holds, on the secrets Secret, the install the bootstrap provider began last:
+// the ChalkosConfig's name and the time, as name@RFC3339. Writing it moves the Secret's
+// resourceVersion, which fences the install against a rotation: a rotation Step that loaded the
+// secrets before the install began conflicts on its save, and one that loads them after it sees
+// the install running when it lists the Machines.
+const InstallAnnotation = "bootstrap.cluster.x-k8s.io/chalkos-install"
+
+// FenceInstall writes InstallAnnotation with value on the secrets Secret of cluster, the
+// Cluster's namespace and name, on condition that the Secret is still at version, the
+// resourceVersion the install's secrets were read at. It tells whether it was: false when the
+// secrets changed since, so the install must be built again from them. It changes nothing else
+// of the Secret.
+func FenceInstall(ctx context.Context, c client.Writer, cluster client.ObjectKey, version, value string) (bool, error) {
+	patch, err := json.Marshal(map[string]any{"metadata": map[string]any{
+		"resourceVersion": version,
+		"annotations":     map[string]string{InstallAnnotation: value},
+	}})
+	if err != nil {
+		return false, err
+	}
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: cluster.Namespace, Name: Name(cluster.Name)}}
+	switch err := c.Patch(ctx, secret, client.RawPatch(types.MergePatchType, patch)); {
+	case apierrors.IsConflict(err):
+		return false, nil
+	case err != nil:
+		return false, fmt.Errorf("fence the install on the Secret %s: %w", client.ObjectKeyFromObject(secret), err)
+	}
+	return true, nil
+}
 
 // Record is the control-plane provider's record of the rotations of a cluster's secrets: the one
 // that runs, and the last MaxOutcomes that finished, the oldest first.
@@ -116,6 +148,9 @@ type Store struct {
 	// Keep are the ids that trimming the outcomes keeps, those of spec.rotations.
 	Keep []string
 
+	// pinned is the version Pin fixed, which every later Load must find; empty while unpinned.
+	pinned string
+
 	// secret, secrets and record are as last loaded or saved.
 	secret  *corev1.Secret
 	secrets clustersecrets.Secrets
@@ -131,11 +166,15 @@ func NewStore(c client.Client, cluster client.ObjectKey, now func() time.Time) *
 }
 
 // Load reads the secrets and the Record, keeps them with the Secret, and returns a copy of the
-// secrets with the Secret's resourceVersion.
+// secrets with the Secret's resourceVersion. Once pinned, it fails with an error that wraps
+// rotation.ErrConflict when the Secret is at another version than Pin fixed.
 func (s *Store) Load(ctx context.Context) (clustersecrets.Secrets, string, error) {
 	var secret corev1.Secret
 	if err := s.c.Get(ctx, s.key, &secret); err != nil {
 		return clustersecrets.Secrets{}, "", err
+	}
+	if s.pinned != "" && secret.ResourceVersion != s.pinned {
+		return clustersecrets.Secrets{}, "", fmt.Errorf("%w: the Secret %s moved on from version %s, at which the Machines were listed", rotation.ErrConflict, s.key, s.pinned)
 	}
 	sec, err := decode(&secret)
 	if err != nil {
@@ -239,8 +278,21 @@ func (s *Store) write(ctx context.Context, sec clustersecrets.Secrets, rec Recor
 		}
 		return err
 	}
+	if s.pinned != "" {
+		s.pinned = secret.ResourceVersion
+	}
 	s.secret, s.secrets, s.record = secret, kept, rec
 	return nil
+}
+
+// Pin fixes the version of the Secret as last loaded or saved, at which the caller read what the
+// Steps depend on, such as the Machines that take part: every later Load fails with an error that
+// wraps rotation.ErrConflict once another writer moved the Secret on, as the bootstrap provider
+// does with InstallAnnotation when an install begins. The Store's own saves move the pin along.
+func (s *Store) Pin() {
+	if s.secret != nil {
+		s.pinned = s.secret.ResourceVersion
+	}
 }
 
 // Secrets returns a copy of the secrets as last loaded or saved.

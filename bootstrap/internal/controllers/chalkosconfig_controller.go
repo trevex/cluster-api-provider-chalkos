@@ -146,7 +146,7 @@ type ChalkosConfigReconciler struct {
 // +kubebuilder:rbac:groups=cluster.x-k8s.io,resources=clusters,verbs=get;list;watch
 // +kubebuilder:rbac:groups=cluster.x-k8s.io,resources=machines,verbs=get;list;watch;patch
 // +kubebuilder:rbac:groups=controlplane.cluster.x-k8s.io,resources=chalkoscontrolplanes,verbs=get;list;watch
-// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;create
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;create;patch
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 // SetupWithManager registers the reconciler with mgr.
@@ -429,15 +429,17 @@ func (r *ChalkosConfigReconciler) install(ctx context.Context, s *scope, addr st
 	if err := s.checkpoint(ctx); err != nil {
 		return ctrl.Result{}, err
 	}
-	// The control plane steps no rotation while the checkpoint reports the install running; one
-	// may have changed the secrets after they were read and before it saw the checkpoint. Then
-	// nothing is installed, and the next pass builds the install again from the secrets of then.
-	switch _, now, ok, err := secrets.GetVersion(ctx, r.APIReader, client.ObjectKeyFromObject(s.cluster)); {
+	// The control plane steps no rotation while the checkpoint reports the install running. The
+	// fence, written after the checkpoint and only while the Secret is still at the version the
+	// secrets were read at, moves the Secret on: a rotation Step that listed the Machines before
+	// the checkpoint then fails with a conflict before it saves, and one that lists them after
+	// sees the install. A fence that finds the secrets changed installs nothing, and the next pass
+	// builds the install again from the secrets of then.
+	fenced, err := secrets.FenceInstall(ctx, r.Client, client.ObjectKeyFromObject(s.cluster), version, s.cfg.Name+"@"+time.Now().UTC().Format(time.RFC3339))
+	switch {
 	case err != nil:
 		return ctrl.Result{}, err
-	case !ok:
-		return ctrl.Result{}, fmt.Errorf("the Cluster's secrets %s are gone", secrets.Name(s.cluster.Name))
-	case now != version:
+	case !fenced:
 		log.Info("The cluster's secrets changed since they were read; installing again with them")
 		s.set(metav1.ConditionFalse, bootstrapv1.InstallingReason, "The cluster's secrets changed since they were read; installing again with them")
 		return ctrl.Result{RequeueAfter: requeueNow}, nil

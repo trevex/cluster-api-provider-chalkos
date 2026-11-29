@@ -846,3 +846,51 @@ func TestSettleKeepsTheSpecOutcomes(t *testing.T) {
 		t.Errorf("the record names %+v running after the settle, want none", got.Running)
 	}
 }
+
+// listHook runs after once, right after the first list of ChalkosConfigs it reads.
+type listHook struct {
+	client.Reader
+	after func()
+}
+
+func (h *listHook) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	err := h.Reader.List(ctx, list, opts...)
+	if _, ok := list.(*bootstrapv1.ChalkosConfigList); ok && err == nil && h.after != nil {
+		after := h.after
+		h.after = nil
+		after()
+	}
+	return err
+}
+
+// An install that begins after the rotation listed the Machines fences the secrets Secret, as the
+// bootstrap provider does: the Step fails with a conflict and saves nothing, and the next pass
+// waits for the install.
+func TestRotationFencedByAnInstall(t *testing.T) {
+	e := newEnv(t, 1, true)
+	f, _ := e.rotating(1)
+	w := f.worker("w1", e.secrets())
+	e.notInstalled(w.Name, bootstrapv1.InstallingReason, "Reading the image")
+	e.setRotations(ncRotation)
+	// The bootstrap provider read the secrets at this version.
+	read := e.secretsSecret().ResourceVersion
+	e.r.APIReader = &listHook{Reader: testClient, after: func() {
+		e.installing(w.Name)
+		ok, err := secrets.FenceInstall(t.Context(), testClient, client.ObjectKeyFromObject(e.cluster()), read, w.Name+"@2026-11-29T20:00:00Z")
+		if err != nil || !ok {
+			t.Fatalf("FenceInstall = %v, %v", ok, err)
+		}
+	}}
+	res := e.mustReconcile()
+	if e.secrets().Rotation != nil {
+		t.Fatal("the rotation began although an install began after the Machines were listed")
+	}
+	if res.RequeueAfter != requeueNow {
+		t.Errorf("requeue after %s, want at once", res.RequeueAfter)
+	}
+	e.mustReconcile()
+	if e.secrets().Rotation != nil {
+		t.Fatal("the rotation began while the install ran")
+	}
+	wantConditionReason(t, e.cp(), controlplanev1.RotatingCondition, metav1.ConditionFalse, controlplanev1.NotRotatingReason, "the install of the ChalkosConfig w1")
+}
