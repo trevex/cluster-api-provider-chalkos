@@ -18,6 +18,7 @@ package controllers
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"strings"
@@ -75,7 +76,8 @@ func renewAt(notAfter time.Time) time.Time {
 // hands every node a certificate of the node CA it issues with. A worker the control planes list as
 // revoked, or whose revocation the secrets record as not refreshed, is not renewed, nor is any
 // while no control plane says which workers are revoked. The NodeCertificatesRenewed condition
-// names the workers whose renewal failed; a failure holds no other step.
+// names the workers whose renewal failed; a worker that does not answer is no failure and is read
+// again at the next look. A failure holds no other step.
 func (r *ChalkosControlPlaneReconciler) reconcileRenewal(ctx context.Context, s *scope, sec clustersecrets.Secrets) (ctrl.Result, error) {
 	if s.stepped {
 		return ctrl.Result{}, nil
@@ -130,9 +132,13 @@ func (r *ChalkosControlPlaneReconciler) reconcileRenewal(ctx context.Context, s 
 	for i, n := range nodes {
 		exp, err := expiries[i], readErrs[i]
 		switch {
+		case unreachable(err):
+			// MachineHealthCheck watches a worker that is down; the next check reads it again.
+			log.Info("The worker does not answer; reading its node certificate's expiry at the next check", "machine", n.Name, "error", err.Error())
+			continue
 		case err != nil:
 			log.Info("Reading the node certificate's expiry failed", "machine", n.Name, "error", err.Error())
-			failures = append(failures, fmt.Sprintf("%s: reading its expiry: %s", n.Name, node.ConditionError(err)))
+			failures = append(failures, readFailure(n.Name, err))
 			continue
 		case exp.IsZero():
 			// A node that does not report its expiry is not renewed.
@@ -153,6 +159,10 @@ func (r *ChalkosControlPlaneReconciler) reconcileRenewal(ctx context.Context, s 
 			continue
 		}
 		notAfter, err := r.renewNode(ctx, sec, n.Name, n.Address, sdk.NodeNames(n.Name, n.Documents), exp, now)
+		if unreachable(err) {
+			log.Info("The worker does not answer; renewing its node certificate at the next check", "machine", n.Name, "error", err.Error())
+			continue
+		}
 		if err != nil {
 			log.Info("Renewing the node certificate failed", "machine", n.Name, "error", err.Error())
 			failures = append(failures, fmt.Sprintf("%s: %s", n.Name, node.ConditionError(err)))
@@ -164,6 +174,29 @@ func (r *ChalkosControlPlaneReconciler) reconcileRenewal(ctx context.Context, s 
 		machineutil.Event(r.Recorder, s.cp, nil, corev1.EventTypeNormal, "NodeCertificateRenewed", "RenewNodeCertificate", "%s", msg)
 	}
 	return done(next), nil
+}
+
+// readFailure says why the expiry of the node certificate of the worker name could not be read;
+// for a certificate that expired, also how to renew it.
+func readFailure(name string, err error) string {
+	msg := fmt.Sprintf("%s: reading its expiry: %s", name, node.ConditionError(err))
+	if invalid := (x509.CertificateInvalidError{}); errors.As(err, &invalid) && invalid.Reason == x509.Expired {
+		msg += "; renew it with chalkctl node renew " + name
+	}
+	return msg
+}
+
+// unreachable tells whether err says the node did not answer, which the controller does not report
+// as a failed renewal, rather than that it refused: a certificate that does not verify, as one that
+// expired, is a refusal, and needs chalkctl node renew.
+func unreachable(err error) bool {
+	if !node.Unreachable(err) {
+		return false
+	}
+	var invalid x509.CertificateInvalidError
+	var unknown x509.UnknownAuthorityError
+	var hostname x509.HostnameError
+	return !errors.As(err, &invalid) && !errors.As(err, &unknown) && !errors.As(err, &hostname)
 }
 
 // renewNode issues the node name at addr a node certificate for names from the node CA of sec at

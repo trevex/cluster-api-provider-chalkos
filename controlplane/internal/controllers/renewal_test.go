@@ -17,8 +17,11 @@ limitations under the License.
 package controllers
 
 import (
+	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -33,9 +36,11 @@ import (
 	kubernetesv1 "github.com/trevex/chalkos/pkg/api/kubernetes/v1"
 	"github.com/trevex/chalkos/pkg/clustersecrets"
 	"github.com/trevex/chalkos/pkg/pki"
+	"github.com/trevex/chalkos/pkg/sdk/sdktest"
 
 	bootstrapv1 "github.com/trevex/cluster-api-provider-chalkos/bootstrap/api/v1alpha1"
 	controlplanev1 "github.com/trevex/cluster-api-provider-chalkos/controlplane/api/v1alpha1"
+	"github.com/trevex/cluster-api-provider-chalkos/pkg/node"
 	"github.com/trevex/cluster-api-provider-chalkos/pkg/node/nodetest"
 )
 
@@ -150,14 +155,53 @@ func TestRenewalRenewsADueWorker(t *testing.T) {
 		t.Errorf("event %q, want the renewal of w1", ev)
 	}
 
-	// Until the next look, nothing is read: a worker that stops answering goes unnoticed.
+	// A worker that stops answering is no failed renewal: MachineHealthCheck watches it, and the
+	// next check reads it again.
 	e.fake.Update("10.0.1.2", func(n *nodetest.Node) { n.Err = nodetest.Unreachable("10.0.1.2") })
-	e.mustReconcile()
-	e.wantRenewedCondition(metav1.ConditionTrue, "")
 	e.clock.Step(renewalCheck)
 	e.mustReconcile()
-	e.wantRenewedCondition(metav1.ConditionFalse, "w2: reading its expiry: unreachable")
+	if next := e.r.nextRenewal(e.cluster().UID).Sub(e.clock.Now()); next <= renewalRetry || next > renewalCheck {
+		t.Errorf("next look in %v with an unreachable worker, want the next check", next)
+	}
+	e.wantRenewedCondition(metav1.ConditionTrue, "")
+	e.fake.Update("10.0.1.2", func(n *nodetest.Node) { n.Err = nil; n.NodeCertificateExpiry = e.clock.Now().Add(30 * day) })
+	e.mustReconcile()
+	e.wantRenewed("10.0.1.2", "w2", 0, s)
+	e.clock.Step(renewalCheck)
+	e.mustReconcile()
+	e.wantRenewed("10.0.1.2", "w2", 1, s)
 	e.wantRenewed("10.0.1.1", "w1", 1, s)
+}
+
+// A worker whose certificate expired refuses the connection, which is a failure that names chalkctl
+// node renew; one that does not answer is unreachable.
+func TestRenewalTellsAnExpiredWorkerFromAnUnreachableOne(t *testing.T) {
+	past := time.Now().Add(-2 * pki.LeafValidity)
+	s, err := clustersecrets.Generate(past)
+	if err != nil {
+		t.Fatal(err)
+	}
+	expired, err := pki.IssueNode(s.NodeCA, pki.NodeNames{CommonName: "w1", DNSNames: []string{"w1"}}, past)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pair, err := tls.X509KeyPair([]byte(expired.Certificate), []byte(expired.Key))
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := sdktest.ServeTLS(t, http.NotFoundHandler(), &tls.Config{Certificates: []tls.Certificate{pair}, NextProtos: []string{"h2"}})
+	_, err = node.New().NodeCertificateExpiry(t.Context(), addr, s, "w1")
+	if err == nil || unreachable(err) {
+		t.Fatalf("an expired worker: %v, want a refusal", err)
+	}
+	if msg := readFailure("w1", err); !strings.Contains(msg, "chalkctl node renew w1") {
+		t.Errorf("failure %q, want it to name chalkctl node renew", msg)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	if _, err := node.New().NodeCertificateExpiry(ctx, "127.0.0.1:1", s, "w1"); !unreachable(err) {
+		t.Errorf("a worker that does not answer: %v, want unreachable", err)
+	}
 }
 
 // A worker falls due between looks: the controller looks again at the time it falls due.

@@ -718,11 +718,12 @@ control plane delivers to its chalkd, as `chalkctl node renew` does, and the eve
 - a certificate that a new one would not outlast because the node CA expires first; rotate the
   node CA then.
 
-The condition `NodeCertificatesRenewed` is `False` with the reason `RenewalFailed` while a
-worker's certificate cannot be read or renewed, and its message names each such worker and why;
-the event `NodeCertificateRenewalFailed` says the same. The control plane tries again five
-minutes later, and a failure holds no other step. A worker whose certificate expired no longer
-verifies and needs `chalkctl node renew`.
+A worker that does not answer is logged and read again at the next check; a MachineHealthCheck
+watches its health. When a worker answers and refuses, or its certificate cannot be renewed, the
+condition `NodeCertificatesRenewed` turns `False` with the reason `RenewalFailed`. Its message
+names each such worker and why, and the event `NodeCertificateRenewalFailed` says the same. The
+control plane tries again five minutes later, and a failure holds no other step. A worker whose
+certificate expired no longer verifies, and the message names `chalkctl node renew` for it.
 
 ### Rotating with chalkctl as a break-glass
 

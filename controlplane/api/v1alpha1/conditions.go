@@ -270,7 +270,8 @@ const (
 	// last looked.
 	NodeCertificatesRenewedReason = "Renewed"
 	// NodeCertificateRenewalFailedReason documents a worker whose node certificate is due and could
-	// not be renewed, or could not be read; the message names the workers and why.
+	// not be renewed, or could not be read; the message names the workers and why. A worker that
+	// does not answer is no failure: it is read again at the next look.
 	NodeCertificateRenewalFailedReason = "RenewalFailed"
 )
 
