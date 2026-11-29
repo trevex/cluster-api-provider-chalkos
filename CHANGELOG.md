@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/trevex/cluster-api-provider-chalkos/compare/v0.3.1...v0.4.0) (2026-11-29)
+
+
+### Features
+
+* remediate unhealthy control-plane Machines and report their health as KubeadmControlPlane does ([#16](https://github.com/trevex/cluster-api-provider-chalkos/issues/16)) ([7221953](https://github.com/trevex/cluster-api-provider-chalkos/commit/7221953bab2443f4b1a7df5a81313b6956f3352f))
+
 ## [0.3.1](https://github.com/trevex/cluster-api-provider-chalkos/compare/v0.3.0...v0.3.1) (2026-11-28)
 
 
