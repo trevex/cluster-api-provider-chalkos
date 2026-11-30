@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.1](https://github.com/trevex/cluster-api-provider-chalkos/compare/v0.6.0...v0.6.1) (2026-11-30)
+
+
+### Bug Fixes
+
+* list the 0.6 release series so clusterctl can install 0.6 releases ([#23](https://github.com/trevex/cluster-api-provider-chalkos/issues/23)) ([3c2aadb](https://github.com/trevex/cluster-api-provider-chalkos/commit/3c2aadb5a3afbe73a235cb44997df5fd4876b630))
+
 ## [0.6.0](https://github.com/trevex/cluster-api-provider-chalkos/compare/v0.5.0...v0.6.0) (2026-11-30)
 
 
