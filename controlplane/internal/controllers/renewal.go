@@ -133,13 +133,15 @@ func (r *ChalkosControlPlaneReconciler) reconcileRenewal(ctx context.Context, s 
 		return ctrl.Result{}, nil
 	}
 	log := ctrl.LoggerFrom(ctx)
-	nodes, _, err := r.installedNodes(ctx, s, true)
-	var docsErr *documentsError
-	switch {
-	case errors.As(err, &docsErr):
-		return r.renewalDone(s, state, now, now.Add(renewalCheck), []string{err.Error()}, nil, sec), nil
-	case err != nil:
+	nodes, _, bad, err := r.installedNodes(ctx, s, true)
+	if err != nil {
 		return ctrl.Result{}, err
+	}
+	// A worker whose documents cannot be built is reported; the others are renewed.
+	var failures []string
+	for _, b := range bad {
+		log.Info("The worker's documents cannot be built; not renewing its node certificate", "machine", b.machine, "error", b.err.Error())
+		failures = append(failures, b.machine+": its documents cannot be built: "+b.err.Error())
 	}
 	// The revoked nodes are read before the workers, as they read the scope's statuses, which are
 	// not for concurrent use; they matter only once a worker is due.
@@ -160,7 +162,7 @@ func (r *ChalkosControlPlaneReconciler) reconcileRenewal(ctx context.Context, s 
 	_ = g.Wait()
 
 	next := now.Add(renewalCheck)
-	var failures, cappedNames []string
+	var cappedNames []string
 	for i, res := range results {
 		name := nodes[i].Name
 		switch res.outcome {

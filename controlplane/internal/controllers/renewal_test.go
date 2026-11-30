@@ -27,6 +27,7 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/events"
 
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
@@ -45,13 +46,13 @@ import (
 )
 
 // renewalWorker creates the installed worker Machine name of the Cluster, served by the fake at
-// addr, whose node certificate expires at notAfter.
-func (e *env) renewalWorker(name, addr string, notAfter time.Time) {
+// addr, whose node certificate expires at notAfter, with its ChalkosConfig of the pool files.
+func (e *env) renewalWorker(name, addr string, notAfter time.Time, files ...runtime.RawExtension) {
 	e.t.Helper()
 	labels := map[string]string{clusterv1.ClusterNameLabel: clusterName}
 	e.create(&bootstrapv1.ChalkosConfig{
 		ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: name, Labels: labels},
-		Spec:       bootstrapv1.ChalkosConfigSpec{Image: image},
+		Spec:       bootstrapv1.ChalkosConfigSpec{Image: image, Files: files},
 	})
 	m := &clusterv1.Machine{
 		ObjectMeta: metav1.ObjectMeta{Namespace: e.ns, Name: name, Labels: labels},
@@ -391,4 +392,26 @@ func TestRenewalSkipsASteppedPass(t *testing.T) {
 	e.wantRenewed("10.0.1.1", "w1", 0, s)
 	e.mustReconcile()
 	e.wantRenewed("10.0.1.1", "w1", 1, s)
+}
+
+// A worker whose documents cannot be built is named as a failed renewal, and the other workers
+// are still renewed; a rotation holds on such a worker instead (TestRotationDocumentsError).
+func TestRenewalGoesOnPastAWorkerWithoutDocuments(t *testing.T) {
+	e := newEnv(t, 1, true)
+	e.controlPlanes(1)
+	s := e.secrets()
+	// A pool's files may not hold a Cluster document.
+	e.renewalWorker("w1", "10.0.1.1", e.clock.Now().Add(30*day), clusterFile("other.local"))
+	e.renewalWorker("w2", "10.0.1.2", e.clock.Now().Add(30*day))
+	e.restart()
+	e.mustReconcile()
+	e.wantRenewed("10.0.1.1", "w1", 0, s)
+	e.wantRenewed("10.0.1.2", "w2", 1, s)
+	e.wantRenewedCondition(metav1.ConditionFalse, "w1: its documents cannot be built: ")
+	before := conditions.Get(e.cp(), controlplanev1.NodeCertificatesRenewedCondition).Message
+	e.clock.Step(renewalRetry)
+	e.mustReconcile()
+	if after := conditions.Get(e.cp(), controlplanev1.NodeCertificatesRenewedCondition).Message; after != before {
+		t.Errorf("the message changed from %q to %q", before, after)
+	}
 }

@@ -137,10 +137,11 @@ func (r *ChalkosControlPlaneReconciler) reconcileRotation(ctx context.Context, s
 		}
 	}
 
-	nodes, wait, err := r.installedNodes(ctx, s, false)
-	var docsErr *documentsError
+	nodes, wait, bad, err := r.installedNodes(ctx, s, false)
 	switch {
-	case errors.As(err, &docsErr):
+	case err == nil && len(bad) > 0:
+		// Every node takes part in a rotation: one whose documents cannot be built holds it.
+		err = bad[0]
 		log.Info("The rotation cannot step", "rotation", c.id, "error", err.Error())
 		held(controlplanev1.RotatingInternalErrorReason, "cannot step: "+err.Error())
 		return ctrl.Result{RequeueAfter: machineutil.RetryAfter}, loaded, nil
@@ -228,16 +229,18 @@ func (e *documentsError) Unwrap() error { return e.err }
 // A Machine whose installed node does not answer takes part, so that the rotation waits for it.
 // wait is what keeps the step from running, as it follows "waits for ": an install that runs,
 // built from the secrets as they were; an installed Machine without an InternalIP to reach its
-// node at; a Machine whose ChalkosConfig is gone. It is empty when nothing does.
-func (r *ChalkosControlPlaneReconciler) installedNodes(ctx context.Context, s *scope, workersOnly bool) (nodes []rotation.Node, wait string, err error) {
+// node at; a Machine whose ChalkosConfig is gone. It is empty when nothing does. bad are the
+// Machines whose documents cannot be built, sorted by name, which nodes leaves out: a rotation
+// holds on any of them, while the renewal reports them and goes on with the others.
+func (r *ChalkosControlPlaneReconciler) installedNodes(ctx context.Context, s *scope, workersOnly bool) (nodes []rotation.Node, wait string, bad []*documentsError, err error) {
 	inCluster := client.MatchingLabels{clusterv1.ClusterNameLabel: s.cluster.Name}
 	var machines clusterv1.MachineList
 	if err := r.APIReader.List(ctx, &machines, client.InNamespace(s.cluster.Namespace), inCluster); err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 	var cfgList bootstrapv1.ChalkosConfigList
 	if err := r.APIReader.List(ctx, &cfgList, client.InNamespace(s.cluster.Namespace), inCluster); err != nil {
-		return nil, "", err
+		return nil, "", nil, err
 	}
 	cfgs := map[string]*bootstrapv1.ChalkosConfig{}
 	for i := range cfgList.Items {
@@ -259,7 +262,7 @@ func (r *ChalkosControlPlaneReconciler) installedNodes(ctx context.Context, s *s
 				missing = append(missing, m.Name)
 				continue
 			case err != nil:
-				return nil, "", err
+				return nil, "", nil, err
 			}
 		}
 		if !ptr.Deref(cfg.Status.Installed, false) {
@@ -281,13 +284,15 @@ func (r *ChalkosControlPlaneReconciler) installedNodes(ctx context.Context, s *s
 		dm.ProviderID = m.Spec.ProviderID
 		docs, err := documents.For(dm, s.cp.Spec.Files, cfg.Spec.Files)
 		if err != nil {
-			return nil, "", &documentsError{machine: m.Name, err: err}
+			bad = append(bad, &documentsError{machine: m.Name, err: err})
+			continue
 		}
 		nodes = append(nodes, rotation.Node{Name: m.Name, Address: addr, Documents: docs})
 	}
 	// The driver takes the control planes in turn in the order passed, which must not change
 	// from one step to the next.
 	slices.SortFunc(nodes, func(a, b rotation.Node) int { return cmp.Compare(a.Name, b.Name) })
+	slices.SortFunc(bad, func(a, b *documentsError) int { return cmp.Compare(a.machine, b.machine) })
 	switch {
 	case len(missing) > 0:
 		wait = fmt.Sprintf("the ChalkosConfig of the %s, which is not found", names("Machine", missing))
@@ -296,7 +301,7 @@ func (r *ChalkosControlPlaneReconciler) installedNodes(ctx context.Context, s *s
 	case len(running) > 0:
 		wait = "the install of the " + names("ChalkosConfig", running)
 	}
-	return nodes, wait, nil
+	return nodes, wait, bad, nil
 }
 
 // names is the noun, plural for more than one, followed by the names, sorted, at most three.
