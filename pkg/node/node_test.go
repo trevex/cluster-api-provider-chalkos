@@ -32,7 +32,9 @@ import (
 	"github.com/trevex/chalkos/pkg/pki"
 	"github.com/trevex/chalkos/pkg/sdk"
 	sdkkubernetes "github.com/trevex/chalkos/pkg/sdk/layers/kubernetes"
+	"github.com/trevex/chalkos/pkg/sdk/rotation/rotationtest"
 	"github.com/trevex/chalkos/pkg/sdk/sdktest"
+	"github.com/trevex/chalkos/pkg/tool/tooltest"
 
 	"github.com/trevex/cluster-api-provider-chalkos/internal/chalkostest"
 	"github.com/trevex/cluster-api-provider-chalkos/pkg/node"
@@ -159,6 +161,41 @@ func TestKubernetesCalls(t *testing.T) {
 	}
 	if err := c.Bootstrap(context.Background(), n.Addr, s, "cp-2"); !errors.Is(err, sdk.ErrOtherNode) {
 		t.Errorf("Bootstrap as cp-2 = %v, want ErrOtherNode", err)
+	}
+}
+
+// The node reports its node certificate's expiry.
+func TestNodeCertificateExpiry(t *testing.T) {
+	s := generate(t)
+	chalkostest.Chdir(t)
+	// Status asks systemctl for the failed units, which the fake runner answers with none.
+	server := &chalkd.Server{Mode: nodev1.Mode_MODE_NORMAL, Run: &tooltest.Runner{}}
+	n := sdktest.Serve(t, server, s.OSCA, s.NodeCA, "w-1", nil)
+	got, err := node.New().NodeCertificateExpiry(t.Context(), n.Addr, s, "w-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := server.Certificate.Current().Leaf.NotAfter; !got.Equal(want) {
+		t.Errorf("expiry %s, want %s", got, want)
+	}
+}
+
+// The node serves a delivered node certificate from then on.
+func TestDeliverNodeCertificate(t *testing.T) {
+	s := generate(t)
+	c := rotationtest.New(t, s, []rotationtest.Spec{{Name: "w-1"}})
+	cert, err := pki.IssueNode(s.NodeCA, pki.NodeNames{CommonName: "w-1", DNSNames: []string{"w-1"}}, time.Now().Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := node.New().DeliverNodeCertificate(t.Context(), c.Addrs["w-1"], s, "w-1", cert); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := c.Nodes["w-1"].Cert.Fingerprint(), rotationtest.Fingerprint(t, cert.Certificate); got != want {
+		t.Errorf("the node serves %s, want the delivered %s", got, want)
+	}
+	if _, err := node.New().DeliverNodeCertificate(t.Context(), c.Addrs["w-1"], s, "w-2", cert); !errors.Is(err, sdk.ErrOtherNode) {
+		t.Errorf("DeliverNodeCertificate as w-2 = %v, want ErrOtherNode", err)
 	}
 }
 

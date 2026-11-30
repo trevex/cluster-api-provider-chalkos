@@ -257,6 +257,25 @@ const (
 	CertificatesNotExpiringReason = "NotExpiring"
 )
 
+// NodeCertificatesRenewedCondition reports whether the control plane renewed the node
+// certificate of every worker that was due when it last looked. The controller issues a worker's
+// node certificate from the node CA a day before two thirds of its lifetime have passed, when its
+// chalkd would ask for one, and delivers it to the worker's chalkd, so a worker does not depend on reaching a control plane's chalkd
+// through the cluster's endpoint to renew it. Control planes renew their own.
+const NodeCertificatesRenewedCondition = "NodeCertificatesRenewed"
+
+// Reasons for the NodeCertificatesRenewed condition.
+const (
+	// NodeCertificatesRenewedReason documents that no worker's renewal failed when the controller
+	// last looked. The message names the workers whose renewal the node CA's expiry stops, and
+	// says to rotate the node CA; it is empty when there are none.
+	NodeCertificatesRenewedReason = "Renewed"
+	// NodeCertificateRenewalFailedReason documents a worker whose node certificate is due and could
+	// not be renewed, or could not be read; the message names the workers and why. A worker that
+	// does not answer is no failure: it is read again at the next look.
+	NodeCertificateRenewalFailedReason = "RenewalFailed"
+)
+
 // Reasons of a control-plane Machine's OwnerRemediated condition, which a MachineHealthCheck
 // creates and the control plane sets while it remediates the Machine. They are the reasons Cluster
 // API's own control plane uses.

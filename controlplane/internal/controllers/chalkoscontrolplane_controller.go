@@ -119,6 +119,12 @@ type ChalkosControlPlaneReconciler struct {
 	// a step neither sends a node a delivery it still applies nor repeats a line. A Driver serves
 	// one cluster and is never shared; one dropped, as after a restart, costs no progress.
 	drivers map[types.UID]*rotation.Driver
+
+	// renewalsMu guards renewals.
+	renewalsMu sync.Mutex
+	// renewals are the state of the looks at the workers' node certificates of each Cluster, by
+	// its UID. They live only in memory: a restarted controller looks at once.
+	renewals map[types.UID]renewalState
 }
 
 // +kubebuilder:rbac:groups=controlplane.cluster.x-k8s.io,resources=chalkoscontrolplanes,verbs=get;list;watch;update;patch
@@ -196,7 +202,7 @@ func (r *ChalkosControlPlaneReconciler) Reconcile(ctx context.Context, req ctrl.
 		conditionlog.Changes(ctrl.LoggerFrom(ctx), before, cp.Status.Conditions,
 			controlplanev1.InitializedCondition, controlplanev1.AvailableCondition,
 			controlplanev1.ScalingUpCondition, controlplanev1.MachinesReadyCondition,
-			controlplanev1.ScalingDownCondition, controlplanev1.RollingOutCondition, controlplanev1.RemediatingCondition, controlplanev1.RotatingCondition, controlplanev1.CertificatesExpiringCondition,
+			controlplanev1.ScalingDownCondition, controlplanev1.RollingOutCondition, controlplanev1.RemediatingCondition, controlplanev1.RotatingCondition, controlplanev1.CertificatesExpiringCondition, controlplanev1.NodeCertificatesRenewedCondition,
 			controlplanev1.EtcdClusterHealthyCondition, controlplanev1.ControlPlaneComponentsHealthyCondition, controlplanev1.DeletingCondition)
 		if err := s.patch(ctx); err != nil {
 			rerr = kerrors.NewAggregate([]error{rerr, err})
@@ -205,6 +211,7 @@ func (r *ChalkosControlPlaneReconciler) Reconcile(ctx context.Context, req ctrl.
 	if !cp.DeletionTimestamp.IsZero() || !cluster.DeletionTimestamp.IsZero() {
 		// No rotation runs on a control plane or Cluster that is being deleted.
 		r.forgetDriver(cluster.UID)
+		r.forgetRenewal(cluster.UID)
 	}
 	if !cp.DeletionTimestamp.IsZero() {
 		return r.reconcileDelete(ctx, s)
@@ -265,6 +272,9 @@ type scope struct {
 	// expiring is the CertificatesExpiring condition the expiry step set; nil before the control
 	// plane is initialized, which keeps the condition as it is.
 	expiring *metav1.Condition
+	// renewed is the NodeCertificatesRenewed condition the renewal step set; nil when it did not
+	// look at the workers, which keeps the condition as it is.
+	renewed *metav1.Condition
 }
 
 // nodeStatus is a node's answer to KubernetesStatus.
@@ -287,7 +297,7 @@ func (s *scope) patch(ctx context.Context) error {
 			controlplanev1.AvailableCondition, controlplanev1.InitializedCondition,
 			controlplanev1.MachinesReadyCondition, controlplanev1.ScalingUpCondition,
 			controlplanev1.ScalingDownCondition, controlplanev1.RollingOutCondition, controlplanev1.RemediatingCondition, controlplanev1.RotatingCondition,
-			controlplanev1.CertificatesExpiringCondition, controlplanev1.EtcdClusterHealthyCondition, controlplanev1.ControlPlaneComponentsHealthyCondition,
+			controlplanev1.CertificatesExpiringCondition, controlplanev1.NodeCertificatesRenewedCondition, controlplanev1.EtcdClusterHealthyCondition, controlplanev1.ControlPlaneComponentsHealthyCondition,
 			controlplanev1.DeletingCondition,
 		}},
 		patch.WithStatusObservedGeneration{})
@@ -419,6 +429,11 @@ func (r *ChalkosControlPlaneReconciler) reconcile(ctx context.Context, s *scope)
 		return ctrl.Result{}, err
 	}
 	res = earliest(res, expiry)
+	renewal, err := r.reconcileRenewal(ctx, s, sec)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	res = earliest(res, renewal)
 	renew, err := r.reconcileKubeconfig(ctx, s, sec)
 	if err != nil {
 		return ctrl.Result{}, err

@@ -24,6 +24,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"connectrpc.com/connect/v2"
 	"github.com/google/go-containerregistry/pkg/authn"
@@ -34,6 +35,7 @@ import (
 	nodev1 "github.com/trevex/chalkos/pkg/api/node/v1"
 	"github.com/trevex/chalkos/pkg/clustersecrets"
 	"github.com/trevex/chalkos/pkg/ociimage"
+	"github.com/trevex/chalkos/pkg/pki"
 	"github.com/trevex/chalkos/pkg/sdk"
 	sdkkubernetes "github.com/trevex/chalkos/pkg/sdk/layers/kubernetes"
 
@@ -93,6 +95,13 @@ type Node struct {
 	// PruneRevoked, when set, answers a PruneRevoked through the node, which prunes nothing
 	// otherwise. The Fake calls it without holding its lock.
 	PruneRevoked func() (*kubernetesv1.PruneRevokedResponse, error)
+	// NodeCertificateExpiry is when the node's certificate expires, which NodeCertificateExpiry
+	// answers; zero, as for a node that does not report it, by default. A delivered certificate
+	// sets it to that certificate's expiry.
+	NodeCertificateExpiry time.Time
+	// DeliverNodeCertificate, when set, answers a delivery of a node certificate, which succeeds
+	// otherwise; one it fails is not recorded. The Fake calls it without holding its lock.
+	DeliverNodeCertificate func(cert pki.CertKey) error
 
 	// Installs are the install requests the machine received, in order.
 	Installs []sdk.InstallRequest
@@ -109,6 +118,8 @@ type Node struct {
 	Revoked []string
 	// Prunes counts the PruneRevoked calls the node answered.
 	Prunes int
+	// NodeCertificates are the node certificates delivered to the node, in order.
+	NodeCertificates []pki.CertKey
 }
 
 // Fake is a node.Client of machines and images in memory, keyed by address and by reference. It
@@ -117,6 +128,8 @@ type Fake struct {
 	mu     sync.Mutex
 	nodes  map[string]*Node
 	images map[string]*ociimage.Artifact
+	// expiryReads counts the NodeCertificateExpiry calls.
+	expiryReads int
 }
 
 var _ node.Client = (*Fake)(nil)
@@ -159,6 +172,7 @@ func (f *Fake) Node(addr string) (n Node, ok bool) {
 	n.Removed = slices.Clone(p.Removed)
 	n.HandOffTo = slices.Clone(p.HandOffTo)
 	n.Revoked = slices.Clone(p.Revoked)
+	n.NodeCertificates = slices.Clone(p.NodeCertificates)
 	return n, true
 }
 
@@ -427,6 +441,53 @@ func (f *Fake) PruneRevoked(_ context.Context, addr string, _ clustersecrets.Sec
 		return hook()
 	}
 	return &kubernetesv1.PruneRevokedResponse{ListLength: 100, ListCapacity: 90_000}, nil
+}
+
+// ExpiryReads counts the NodeCertificateExpiry calls of every machine.
+func (f *Fake) ExpiryReads() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.expiryReads
+}
+
+// NodeCertificateExpiry answers the NodeCertificateExpiry of the machine at addr installed as name,
+// and counts the call, also one that fails.
+func (f *Fake) NodeCertificateExpiry(_ context.Context, addr string, _ clustersecrets.Secrets, name string) (time.Time, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.expiryReads++
+	n, err := f.installed(addr, name)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return n.NodeCertificateExpiry, nil
+}
+
+// DeliverNodeCertificate records cert as delivered to the machine at addr installed as name, once
+// its DeliverNodeCertificate hook let it through, and sets its NodeCertificateExpiry.
+func (f *Fake) DeliverNodeCertificate(_ context.Context, addr string, _ clustersecrets.Secrets, name string, cert pki.CertKey) ([]string, error) {
+	f.mu.Lock()
+	n, err := f.installed(addr, name)
+	if err != nil {
+		f.mu.Unlock()
+		return nil, err
+	}
+	hook := n.DeliverNodeCertificate
+	f.mu.Unlock()
+	if hook != nil {
+		if err := hook(cert); err != nil {
+			return nil, err
+		}
+	}
+	leaf, err := pki.ParseCertificate([]byte(cert.Certificate))
+	if err != nil {
+		return nil, err
+	}
+	f.Update(addr, func(n *Node) {
+		n.NodeCertificates = append(n.NodeCertificates, cert)
+		n.NodeCertificateExpiry = leaf.NotAfter
+	})
+	return nil, nil
 }
 
 // cloneMembers is a deep copy of members.
