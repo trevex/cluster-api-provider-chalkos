@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/trevex/cluster-api-provider-chalkos/compare/v0.5.0...v0.6.0) (2026-11-30)
+
+
+### Features
+
+* **controlplane:** renew the workers' node certificates from the control plane ([#20](https://github.com/trevex/cluster-api-provider-chalkos/issues/20)) ([8f17a59](https://github.com/trevex/cluster-api-provider-chalkos/commit/8f17a592e48923d1d80383cb03656358ccf32e7f))
+
 ## [0.5.0](https://github.com/trevex/cluster-api-provider-chalkos/compare/v0.4.0...v0.5.0) (2026-11-29)
 
 
