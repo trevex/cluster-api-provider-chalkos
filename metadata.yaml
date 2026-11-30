@@ -1,6 +1,8 @@
 # Maps release series of major.minor to the Cluster API contract version the chalkos providers
 # implement. clusterctl reads this to pick a compatible provider version for a management
-# cluster's core Cluster API version. Update it only when the contract version changes.
+# cluster's core Cluster API version. Every minor release needs its own entry, added in a pull
+# request before the release pull request that bumps to it; the release-series check refuses one
+# without it.
 apiVersion: clusterctl.cluster.x-k8s.io/v1alpha3
 kind: Metadata
 releaseSeries:
